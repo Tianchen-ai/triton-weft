@@ -1,7 +1,7 @@
 name: Build Triton and Weft
 on:
   push:
-    branches: [main]
+    branches: [main, staging]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -15,7 +15,7 @@ permissions:
   contents: read
 jobs:
   wheel:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.handbook_only }}
+    if: ${{ !github.event.deleted && (github.event_name != 'workflow_dispatch' || !inputs.handbook_only) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -108,6 +108,7 @@ jobs:
           name: triton-host-compiler-wheel
           path: dist/*.whl
   handbook:
+    if: ${{ !github.event.deleted }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

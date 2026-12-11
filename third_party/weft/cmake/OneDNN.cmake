@@ -49,7 +49,15 @@ endif()
 if(NOT _dnnl_root)
   include(ExternalProject)
   set(_dnnl_root "${WEFT_BINARY_DIR}/onednn")
+  set(WEFT_ONEDNN_CACHE_DIR "" CACHE PATH "Persistent directory for oneDNN source, build and install")
+  if(WEFT_ONEDNN_CACHE_DIR)
+    file(SHA256 "${CMAKE_CURRENT_LIST_FILE}" _recipe)
+    string(SHA256 _key "${_recipe};${CMAKE_SYSTEM_PROCESSOR};${CMAKE_CXX_COMPILER};${CMAKE_CXX_COMPILER_VERSION}")
+    set(_prefix PREFIX "${WEFT_ONEDNN_CACHE_DIR}/${_key}")
+    set(_dnnl_root "${WEFT_ONEDNN_CACHE_DIR}/${_key}/install")
+  endif()
   ExternalProject_Add(weft_onednn
+    ${_prefix}
     URL https://codeload.github.com/uxlfoundation/oneDNN/tar.gz/refs/tags/v3.13.4
     URL_HASH SHA256=1e9a4d8dbca13260344931540ad6f0f67dad781d6ca5b75d942fbf6fc3397696
     CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${_dnnl_root} -DCMAKE_INSTALL_LIBDIR=lib
