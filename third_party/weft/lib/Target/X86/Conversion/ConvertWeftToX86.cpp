@@ -3067,13 +3067,19 @@ private:
     indexedSnapshots[result] = memories.at(admit.getRegion());
     return true;
   }
-  bool mayUseBrgemm(Operation &op) {
+  bool packedBfloat(Operation &op, weft::x86::ContractionEngine engine) {
+    auto ftz = op.getAttrOfType<BoolAttr>("allow_subnormal_ftz");
+    return engine == weft::x86::ContractionEngine::MatrixBFloat && ftz && ftz.getValue() &&
+           shape(op.getOperand(1).getType()).size() == 3;
+  }
+  bool mayUseBrgemm(Operation &op, bool allowNativePanel = false) {
     weft::x86::ContractionStorage storage{true, true, false, false};
     auto choice = weft::x86::selectContractionEngine(
         op, target, contractionBackend, storage, arrayValue(op.getResult(0).getType()),
         shape(op.getOperand(0).getType()), shape(op.getOperand(1).getType()),
         shape(op.getResult(0).getType()), /*emitDiagnostics=*/false);
-    return succeeded(choice) && weft::x86::isOneDNNBrgemm(*choice);
+    return succeeded(choice) && (weft::x86::isOneDNNBrgemm(*choice) ||
+                                 (allowNativePanel && packedBfloat(op, *choice)));
   }
   bool selectDirectContractionView(wk::AdmitOp admit) {
     Value result = admit.getResult();
@@ -3090,7 +3096,7 @@ private:
       if (!isa<wk::DotOp, wk::ContractOp, wk::OuterContractOp>(user) ||
           user->getBlock() != admit->getBlock())
         return false;
-      if (!mayUseBrgemm(*user))
+      if (!mayUseBrgemm(*user, true))
         return false;
       if (!last || last->isBeforeInBlock(user)) last = user;
     }
@@ -3146,7 +3152,7 @@ private:
     auto extents = arrayExtents(result, loc);
     auto output = carry ? weft::x86::ArrayStorage{mapped(carry), valid(carry, loc), extents}
                         : weft::x86::allocateArray(b, loc, scalar(result.getType()), extents);
-    if (failed(weft::x86::materializeOneDNNBrgemm(
+    if (failed(weft::x86::materializePanelContraction(
             module, b, loc, target, engine, geom, lhs, rhs, output, bool(carry))))
       return failure();
     bindArray(result, output, loc);
@@ -3286,7 +3292,8 @@ private:
   LogicalResult contraction(Operation &op) {
     auto selected = selectContractionEngine(op, false);
     if (failed(selected)) return failure();
-    if (weft::x86::isOneDNNBrgemm(*selected)) return emitOneDNNContraction(op, *selected);
+    if (weft::x86::isOneDNNBrgemm(*selected) || packedBfloat(op, *selected))
+      return emitOneDNNContraction(op, *selected);
     if (*selected == weft::x86::ContractionEngine::Vector) return simdContraction(op);
     Location loc = op.getLoc();
     Value result = op.getResult(0);
@@ -4535,7 +4542,8 @@ private:
   llvm::SmallPtrSet<Operation *, 8> privateArrayUpdates;
   llvm::DenseMap<Operation *, Value> brgemmAccumulators, privateArrayScales;
   llvm::SmallPtrSet<Operation *, 4> brgemmAdds;
-  DenseMap<Value, std::pair<int64_t, Value>> bfloatGuards;
+  DenseMap<std::pair<Value, unsigned>, std::pair<int64_t, Value>> bfloatGuards;
+  DenseMap<std::pair<Value, unsigned>, Value> bfloatPackedRhs;
   llvm::SmallPtrSet<Operation *, 16> fusedPointwise;
   bool packetPointwise(Operation &op) {
     if (!isa<wk::UnaryOp, wk::BinaryOp, wk::SelectOp, wk::CompareOp,
@@ -5544,7 +5552,8 @@ private:
   LogicalResult arrayContraction(Operation &op) {
     auto selected = selectContractionEngine(op, true);
     if (failed(selected)) return failure();
-    if (weft::x86::isOneDNNBrgemm(*selected)) return emitOneDNNContraction(op, *selected);
+    if (weft::x86::isOneDNNBrgemm(*selected) || packedBfloat(op, *selected))
+      return emitOneDNNContraction(op, *selected);
     Location loc = op.getLoc(); Value result = op.getResult(0);
     auto outputShape = arrayExtents(result, loc);
     if (*selected == weft::x86::ContractionEngine::Vector) {
@@ -5753,28 +5762,47 @@ private:
         return success();
       }))) return failure();
     } else if (amx) {
+      auto geom = weft::x86::describeBrgemmGeometry(
+          op, shape(op.getOperand(0).getType()), shape(op.getOperand(1).getType()), shape(result.getType()));
+      auto ftz = op.getAttrOfType<BoolAttr>("allow_subnormal_ftz");
+      bool allowFTZ = ftz && ftz.getValue();
       weft::x86::ArrayStorage left{mapped(op.getOperand(0)), valid(op.getOperand(0), loc), leftShape};
       weft::x86::ArrayStorage right{mapped(op.getOperand(1)), valid(op.getOperand(1), loc), arrayExtents(op.getOperand(1), loc)};
       auto guardInput = [&](Value source, const weft::x86::ArrayStorage &input, int64_t count) {
-        auto cached = bfloatGuards.find(source);
-        if (cached != bfloatGuards.end() && cached->second.first == leftStatic[1]) return cached->second.second;
+        auto key = std::make_pair(source, allowFTZ);
+        auto cached = bfloatGuards.find(key);
+        if (cached != bfloatGuards.end() && cached->second.first == geom.staticK) return cached->second.second;
         OpBuilder::InsertionGuard guard(b);
         auto birth = arrayBirths.find(source);
         // Private SSA snapshots are immutable. Validate their initialized
         // payload once at birth, rather than again for every consumer tile.
         if (birth != arrayBirths.end()) b.setInsertionPointAfter(birth->second);
-        Value safe = weft::x86::guardAMXBFloat(b, loc, input, count, leftStatic[1]);
-        if (birth != arrayBirths.end()) bfloatGuards[source] = {leftStatic[1], safe};
+        Value safe = weft::x86::guardAMXBFloat(b, loc, input, count, geom.staticK, allowFTZ);
+        if (birth != arrayBirths.end()) bfloatGuards[key] = {geom.staticK, safe};
         return safe;
       };
-      Value leftSafe = guardInput(op.getOperand(0), left, leftStatic[0] * leftStatic[1]);
-      Value rightSafe = guardInput(op.getOperand(1), right, rightStatic[0] * rightStatic[1]);
+      Value rhs = op.getOperand(1);
+      Value packed = right.data;
+      if (!geom.packed3D) {
+        auto key = std::make_pair(rhs, geom.rightReductionFirst);
+        packed = bfloatPackedRhs.lookup(key);
+        if (!packed) {
+          OpBuilder::InsertionGuard guard(b);
+          auto birth = arrayBirths.find(rhs);
+          if (birth != arrayBirths.end()) b.setInsertionPointAfter(birth->second);
+          packed = weft::x86::packAMXBFloat(b, loc, target, right, geom.staticN,
+                                            geom.staticK, geom.rightReductionFirst);
+          if (birth != arrayBirths.end()) bfloatPackedRhs[key] = packed;
+        }
+      }
+      Value leftSafe = guardInput(op.getOperand(0), left, geom.staticM * geom.staticK);
+      Value rightSafe = guardInput(rhs, right, geom.staticN * geom.staticK);
       Value safe = arith::AndIOp::create(b, loc, leftSafe, rightSafe);
       auto choice = scf::IfOp::create(b, loc, TypeRange{}, safe, true);
       OpBuilder::InsertionGuard guard(b);
       b.setInsertionPointToStart(&choice.getThenRegion().front());
       weft::x86::materializeAMXBFloat(module, b, loc, target, left, right, output,
-          leftStatic[0], rightStatic[0], leftStatic[1], leftReductionFirst, rightReductionFirst);
+          geom.staticM, geom.staticN, geom.staticK, geom.leftReductionFirst, packed, geom.packed3D);
       b.setInsertionPointToStart(&choice.getElseRegion().front());
       if (failed(generic())) return failure();
     } else if (failed(generic())) return failure();

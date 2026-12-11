@@ -5,7 +5,7 @@ from pathlib import Path
 from setuptools import find_packages, setup
 
 
-def _version(base: str = "0.2.0") -> str:
+def _version(base: str = "0.2.1") -> str:
     env_sfx = os.environ.get("TRITON_WHEEL_VERSION_SUFFIX")
     if env_sfx is not None:
         return f"{base}{env_sfx}"

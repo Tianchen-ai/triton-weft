@@ -200,10 +200,12 @@ llvm::json::Object x86TargetJSON(const X86Target &target) {
   if (target.hasFeature("amx-bf16")) matrix.push_back("amx-bf16");
   if (target.hasFeature("amx-int8")) matrix.push_back("amx-int8");
 #ifndef WEFT_RELEASE_VERSION
-#define WEFT_RELEASE_VERSION "0.2.0"
+#define WEFT_RELEASE_VERSION "0.2.1"
 #endif
   return llvm::json::Object{
       {"weft_version", WEFT_RELEASE_VERSION},
+      // Lowering support is independent of the chosen SIMD/AMX execution profile.
+      {"amx_bf16_vnni", true},
       {"target", llvm::json::Object{{"arch", "x86_64"}, {"march", target.cpu},
           {"abi", "sysv"}, {"vlen_bits", 0}, {"vector_bits", target.vectorBits},
           {"llvm_cpu", target.baseCPU()}}},

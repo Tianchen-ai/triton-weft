@@ -19,4 +19,4 @@ sdist.exclude = [".local", "__pycache__"]
 [tool.scikit-build.metadata.version]
 provider = "weft_version"
 provider-path = "cmake"
-version = "0.2.0"
+version = "0.2.1"

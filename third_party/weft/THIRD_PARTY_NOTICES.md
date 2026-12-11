@@ -17,6 +17,12 @@ Triton wheel. The declared Clang and OpenMP runtime can be bundled; libc and
 other platform dependencies come from the declared target environment.
 Distributors must preserve the notices required by their chosen components.
 
+## oneDNN
+
+The x86-64 Linux SDK includes the oneDNN shared library and its C headers.
+Its Apache-2.0 license and upstream third-party notices are distributed under
+`licenses/onednn/`.
+
 ## SLEEF exponential
 
 The FP32 vector exponential uses the range reduction, coefficients and binary

@@ -241,14 +241,18 @@ FailureOr<weft::x86::ContractionEngine> weft::x86::selectContractionEngine(
          (storage.rightVector && outputs <= 4096));
   }
   if (integer) return ContractionEngine::MatrixInteger;
-  bool bfloat = arrayResult && target.hasFeature("amx-bf16") && matrixAxes(op) &&
+  bool packedFTZ = right.size() == 3 && allowSubnormalFTZ(op);
+  bool bfloat = target.hasFeature("amx-bf16") &&
       element(op.getResult(0).getType()).isF32() &&
       element(op.getOperand(0).getType()).isBF16() && element(op.getOperand(1).getType()).isBF16() &&
-      storage.leftArray && storage.rightArray;
+      (packedFTZ || (arrayResult && storage.leftArray && storage.rightArray));
   if (bfloat) {
-    auto lhs = matrixOperandShape(op, 0, left), rhs = matrixOperandShape(op, 1, right);
-    bfloat = tileExtent(lhs[0], 1) && tileExtent(rhs[0], 1) &&
-             lhs[1] >= 32 && lhs[1] % 32 == 0 && lhs[1] == rhs[1];
+    auto geom = describeBrgemmGeometry(op, left, right, output);
+    bfloat = geom.valid && !geom.vectorRight && (!geom.packed3D || geom.kBlock == 2) &&
+             tileExtent(geom.staticM, 1) && tileExtent(geom.staticN, 1) &&
+             geom.staticK >= 32 && geom.staticK % 32 == 0 &&
+             (geom.packed3D ? right[0] == left[1] :
+              right[geom.rightReductionFirst ? 0 : 1] == geom.staticK);
   }
   if (req == "matrix" && bfloat)
     return fail("engine=matrix cannot use the guarded BF16 route: its full numerical contract may require vector execution for runtime input values");

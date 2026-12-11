@@ -26,12 +26,19 @@ void intrinsic(ModuleOp module, OpBuilder &b, Location loc, StringRef name, Valu
 // Keep the MemRef visible at the call site until ownership lowering has placed
 // releases. Only this always-inline leaf exposes its borrowed pointer to LLVM.
 void transfer(ModuleOp module, OpBuilder &b, Location loc, const weft::X86Target &target,
-              Value storage, Value offset, int64_t strideBytes, unsigned tile, bool store,
+              Value storage, Value offset, Value strideBytes, unsigned bytes, unsigned tile, bool store,
               int64_t rows = 0, int64_t rowBytes = 0) {
-  auto type = cast<MemRefType>(storage.getType());
-  unsigned bytes = type.getElementTypeBitWidth() / 8;
+  auto type = storage.getType();
+  Value stride = arith::IndexCastUIOp::create(b, loc, b.getI64Type(), strideBytes);
+  if (isa<LLVM::LLVMPointerType>(type)) {
+    Value ptr = LLVM::GEPOp::create(b, loc, type, b.getIntegerType(bytes * 8), storage,
+                                    ValueRange{arith::IndexCastUIOp::create(b, loc, b.getI64Type(), offset)});
+    intrinsic(module, b, loc, "llvm.x86.tileloadd64", ValueRange{integer(b, loc, tile, 8), ptr, stride});
+    return;
+  }
   std::string name = "__weft_amx_" + std::string(store ? "store_" : "load_") +
       std::to_string(tile) + "_" + std::to_string(bytes);
+  if (cast<MemRefType>(type).getElementType().isBF16()) name += "_bf16";
   auto function = module.lookupSymbol<func::FuncOp>(name);
   if (!function) {
     OpBuilder::InsertionGuard guard(b);
@@ -57,14 +64,14 @@ void transfer(ModuleOp module, OpBuilder &b, Location loc, const weft::X86Target
         ValueRange{integer(b, loc, tile, 8), pointer, body->getArgument(2)});
     func::ReturnOp::create(b, loc);
   }
-  auto call = func::CallOp::create(b, loc, function, ValueRange{storage, offset, integer(b, loc, strideBytes, 64)});
+  auto call = func::CallOp::create(b, loc, function, ValueRange{storage, offset, stride});
   if (!store)
     call->setAttr("weft.x86.amx_load", b.getDenseI64ArrayAttr({rows, rowBytes, int64_t(tile)}));
 }
 }
 
 Value weft::x86::guardAMXBFloat(OpBuilder &b, Location loc, const ArrayStorage &input,
-                               int64_t count, int64_t terms) {
+                               int64_t count, int64_t terms, bool allowFTZ) {
   Value safe = integer(b, loc, 1, 1);
   // Two bits of headroom make every partial sum finite. The lower bound makes
   // each product an integer multiple of the smallest normal F32 value.
@@ -81,17 +88,22 @@ Value weft::x86::guardAMXBFloat(OpBuilder &b, Location loc, const ArrayStorage &
     {
       OpBuilder::InsertionGuard guard(b);
       b.setInsertionPointToStart(loop.getBody());
-      Value data = vector::LoadOp::create(b, loc, payload, input.data, loop.getInductionVar());
-      Value bits = arith::BitcastOp::create(b, loc, bitsType, data);
-      Value magnitude = arith::AndIOp::create(b, loc, bits, literal(0x7fff));
-      Value lower = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::uge, magnitude, literal(71 * 128));
-      Value upper = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, magnitude, literal((maximumExponent + 1) * 128));
-      Value good = arith::AndIOp::create(b, loc, lower, upper);
-      good = arith::OrIOp::create(b, loc, good,
-          arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, magnitude, literal(0)));
+      // FTZ permits the TDPBF16PS operand and result denormal behavior (Intel SDM).
+      // Partial snapshots still require the pairwise validity semantics.
       Value validity = vector::LoadOp::create(b, loc, validType, input.valid, loop.getInductionVar());
       validity = arith::TruncIOp::create(b, loc, bitsType.clone(b.getI1Type()), validity);
-      good = arith::AndIOp::create(b, loc, good, validity);
+      Value good = validity;
+      if (!allowFTZ) {
+        Value data = vector::LoadOp::create(b, loc, payload, input.data, loop.getInductionVar());
+        Value bits = arith::BitcastOp::create(b, loc, bitsType, data);
+        Value magnitude = arith::AndIOp::create(b, loc, bits, literal(0x7fff));
+        Value lower = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::uge, magnitude, literal(71 * 128));
+        Value upper = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, magnitude, literal((maximumExponent + 1) * 128));
+        good = arith::AndIOp::create(b, loc, lower, upper);
+        good = arith::OrIOp::create(b, loc, good,
+            arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, magnitude, literal(0)));
+        good = arith::AndIOp::create(b, loc, good, validity);
+      }
       Value all = vector::ReductionOp::create(b, loc, vector::CombiningKind::AND, good);
       scf::YieldOp::create(b, loc, arith::AndIOp::create(b, loc, loop.getRegionIterArgs()[0], all).getResult());
     }
@@ -100,27 +112,23 @@ Value weft::x86::guardAMXBFloat(OpBuilder &b, Location loc, const ArrayStorage &
   return safe;
 }
 
-static void materializeAMX(ModuleOp module, OpBuilder &b, Location loc,
-                           const weft::X86Target &target, const weft::x86::ArrayStorage &left,
-                           const weft::x86::ArrayStorage &right, const weft::x86::ArrayStorage &output,
-                           int64_t rows, int64_t columns, int64_t terms,
-                           bool integerDot, bool leftUnsigned, bool rightUnsigned, Value rightSnapshot,
-                           bool tiledOutput = false, bool leftReductionFirst = false,
-                           bool rightReductionFirst = false, bool maskInputs = false,
-                           int rightByteShift = -1) {
+static Value maskPayload(OpBuilder &b, Location loc, bool maskInputs, Value payload,
+                         const weft::x86::ArrayStorage &source, Value offset) {
+  if (!maskInputs) return payload;
+  auto type = cast<VectorType>(payload.getType());
+  Value bytes = vector::LoadOp::create(b, loc, type.clone(b.getI8Type()), source.valid, offset);
+  Value mask = arith::TruncIOp::create(b, loc, type.clone(b.getI1Type()), bytes);
+  Value zero = arith::ConstantOp::create(b, loc, type,
+      DenseElementsAttr::get(type, b.getZeroAttr(type.getElementType())));
+  return arith::SelectOp::create(b, loc, mask, payload, zero);
+}
+
+static Value packAMXRight(OpBuilder &b, Location loc, const weft::X86Target &target,
+                          const weft::x86::ArrayStorage &right, int64_t columns, int64_t terms,
+                          bool integerDot, bool rightUnsigned, Value rightSnapshot,
+                          bool rightReductionFirst, bool maskInputs, int rightByteShift) {
   int64_t group = integerDot ? 4 : 2;
-  int64_t bytesPerElement = integerDot ? 1 : 2;
-  int64_t reductionTile = !integerDot ? 32 : terms % 64 == 0 ? 64 : terms % 32 == 0 ? 32 : 16;
   int64_t tileColumns = std::min<int64_t>(columns, 16);
-  auto maskPayload = [&](Value payload, const weft::x86::ArrayStorage &source, Value offset) -> Value {
-    if (!maskInputs) return payload;
-    auto type = cast<VectorType>(payload.getType());
-    Value bytes = vector::LoadOp::create(b, loc, type.clone(b.getI8Type()), source.valid, offset);
-    Value mask = arith::TruncIOp::create(b, loc, type.clone(b.getI1Type()), bytes);
-    Value zero = arith::ConstantOp::create(b, loc, type,
-        DenseElementsAttr::get(type, b.getZeroAttr(type.getElementType())));
-    return arith::SelectOp::create(b, loc, mask, payload, zero);
-  };
   auto rightPayload = [&](Value payload) -> Value {
     if (rightByteShift < 0) return payload;
     auto type = cast<VectorType>(payload.getType());
@@ -132,62 +140,6 @@ static void materializeAMX(ModuleOp module, OpBuilder &b, Location loc,
     }
     return arith::TruncIOp::create(b, loc, type.clone(b.getI8Type()), payload);
   };
-  Value leftData = left.data;
-  if (leftReductionFirst) {
-    // Transpose the immutable snapshot in bounded register rectangles. Reads
-    // stay at the contraction, and no author or externally aliased storage is
-    // changed. Partial snapshots are zeroed within the same transpose.
-    Type element = cast<MemRefType>(left.data.getType()).getElementType();
-    auto allocation = memref::AllocOp::create(b, loc,
-        MemRefType::get({ShapedType::kDynamic}, element), index(b, loc, rows * terms));
-    allocation->setAttr("alignment", b.getI64IntegerAttr(64));
-    allocation->setAttr("weft.x86.matrix_operand", b.getStringAttr("left-reduction-last"));
-    leftData = allocation;
-    int64_t rowPacket = std::gcd(rows, int64_t(8));
-    int64_t termPacket = std::gcd(terms, int64_t(8));
-    auto rowLoop = scf::ForOp::create(b, loc, index(b, loc, 0), index(b, loc, rows), index(b, loc, rowPacket));
-    OpBuilder::InsertionGuard rowGuard(b);
-    b.setInsertionPointToStart(rowLoop.getBody());
-    auto termLoop = scf::ForOp::create(b, loc, index(b, loc, 0), index(b, loc, terms), index(b, loc, termPacket));
-    b.setInsertionPointToStart(termLoop.getBody());
-    Type bits = integerDot ? Type(b.getI8Type()) : Type(b.getI16Type());
-    auto rectangleType = VectorType::get({rowPacket * termPacket}, bits);
-    Value rectangle = arith::ConstantOp::create(b, loc, rectangleType,
-        DenseElementsAttr::get(rectangleType, b.getIntegerAttr(bits, 0)));
-    for (int64_t term = 0; term < termPacket; ++term) {
-      Value k = arith::AddIOp::create(b, loc, termLoop.getInductionVar(), index(b, loc, term));
-      Value offset = arith::AddIOp::create(b, loc,
-          arith::MulIOp::create(b, loc, k, index(b, loc, rows)), rowLoop.getInductionVar());
-      Value payload = vector::LoadOp::create(b, loc, VectorType::get({rowPacket}, element), left.data, offset);
-      payload = maskPayload(payload, left, offset);
-      if (!integerDot) payload = arith::BitcastOp::create(b, loc, VectorType::get({rowPacket}, bits), payload);
-      rectangle = vector::InsertStridedSliceOp::create(b, loc, payload, rectangle,
-          ArrayRef<int64_t>{term * rowPacket}, ArrayRef<int64_t>{1});
-    }
-    for (int64_t row = 0; row < rowPacket; ++row) {
-      SmallVector<int64_t> order;
-      for (int64_t term = 0; term < termPacket; ++term) order.push_back(term * rowPacket + row);
-      Value payload = vector::ShuffleOp::create(b, loc, rectangle, rectangle, order);
-      if (!integerDot) payload = arith::BitcastOp::create(b, loc, VectorType::get({termPacket}, element), payload);
-      Value m = arith::AddIOp::create(b, loc, rowLoop.getInductionVar(), index(b, loc, row));
-      Value offset = arith::AddIOp::create(b, loc,
-          arith::MulIOp::create(b, loc, m, index(b, loc, terms)), termLoop.getInductionVar());
-      vector::StoreOp::create(b, loc, payload, leftData, offset);
-    }
-  } else if (maskInputs) {
-    Type element = cast<MemRefType>(left.data.getType()).getElementType();
-    auto allocation = memref::AllocOp::create(b, loc,
-        MemRefType::get({ShapedType::kDynamic}, element), index(b, loc, rows * terms));
-    allocation->setAttr("alignment", b.getI64IntegerAttr(64));
-    leftData = allocation;
-    int64_t packet = std::gcd(rows * terms, int64_t(target.vectorBits / 8));
-    auto loop = scf::ForOp::create(b, loc, index(b, loc, 0), index(b, loc, rows * terms), index(b, loc, packet));
-    OpBuilder::InsertionGuard guard(b);
-    b.setInsertionPointToStart(loop.getBody());
-    Value offset = loop.getInductionVar();
-    Value payload = vector::LoadOp::create(b, loc, VectorType::get({packet}, element), left.data, offset);
-    vector::StoreOp::create(b, loc, maskPayload(payload, left, offset), leftData, offset);
-  }
   auto packedType = MemRefType::get({ShapedType::kDynamic}, b.getI32Type());
   auto allocation = memref::AllocOp::create(b, loc, packedType, index(b, loc, columns * terms / group));
   allocation->setAttr("alignment", b.getI64IntegerAttr(64));
@@ -232,7 +184,7 @@ static void materializeAMX(ModuleOp module, OpBuilder &b, Location loc,
       Value offset = arith::AddIOp::create(b, loc,
           arith::MulIOp::create(b, loc, k, index(b, loc, columns)), columnLoop.getInductionVar());
       Value payload = vector::LoadOp::create(b, loc, VectorType::get({tileColumns}, payloadType), right.data, offset);
-      payload = maskPayload(payload, right, offset);
+      payload = maskPayload(b, loc, maskInputs, payload, right, offset);
       payload = rightPayload(payload);
       if (!integerDot) payload = arith::BitcastOp::create(b, loc, VectorType::get({tileColumns}, bits), payload);
       rectangle = vector::InsertStridedSliceOp::create(b, loc, payload, rectangle,
@@ -251,7 +203,7 @@ static void materializeAMX(ModuleOp module, OpBuilder &b, Location loc,
     allocation->setAttr("weft.x86.matrix_operand", b.getStringAttr("right-reduction-first-to-packed"));
   } else {
     // A memory word holds adjacent K elements. Columns are contiguous in the
-    // tile's VNNI row; all packing remains inside this contraction invocation.
+    // tile's VNNI row; the producer chooses the lifetime of the packed copy.
     // Consume a contiguous cache-line fragment from each input row before
     // visiting the next K packet. A scalar column walk otherwise repeatedly
     // touches more same-set cache lines than the L1 can retain.
@@ -268,7 +220,7 @@ static void materializeAMX(ModuleOp module, OpBuilder &b, Location loc,
               arith::MulIOp::create(b, loc, packing.getInductionVar(), index(b, loc, group)));
           Type inputType = cast<MemRefType>(right.data.getType()).getElementType();
           Value pairs = vector::LoadOp::create(b, loc, VectorType::get({pairsPerPacket * group}, inputType), right.data, source);
-          pairs = maskPayload(pairs, right, source);
+          pairs = maskPayload(b, loc, maskInputs, pairs, right, source);
           pairs = rightPayload(pairs);
           Value bits = integerDot ? pairs : Value(arith::BitcastOp::create(b, loc,
               VectorType::get({pairsPerPacket * group}, b.getI16Type()), pairs));
@@ -289,6 +241,24 @@ static void materializeAMX(ModuleOp module, OpBuilder &b, Location loc,
       }
     }
   }
+  return packed;
+}
+
+static void multiplyTiles(ModuleOp module, OpBuilder &b, Location loc, const weft::X86Target &target,
+                          Value leftData, Value leftOrigin, Value lda, Value packed, Value rightOrigin,
+                          Value ldb, const weft::x86::ArrayStorage &output, int64_t rows, int64_t columns,
+                          int64_t terms, bool integerDot, bool leftUnsigned, bool rightUnsigned,
+                          bool tiledOutput, bool vnni) {
+  int64_t group = integerDot ? 4 : 2;
+  int64_t bytesPerElement = integerDot ? 1 : 2;
+  int64_t reductionTile = !integerDot ? 32 : terms % 64 == 0 ? 64 : terms % 32 == 0 ? 32 : 16;
+  int64_t tileColumns = std::min<int64_t>(columns, 16);
+  auto loadTile = [&](Value base, Value origin, Value offset, Value stride, int64_t bytes,
+                      int tile, int height, int width) {
+    offset = b.createOrFold<arith::AddIOp>(loc, origin, offset);
+    Value strideBytes = b.createOrFold<arith::MulIOp>(loc, stride, index(b, loc, bytes));
+    transfer(module, b, loc, target, base, offset, strideBytes, bytes, tile, false, height, width);
+  };
   int64_t tileRows = std::min<int64_t>(rows, 16);
   int64_t rowCopies = rows % 32 == 0 ? 2 : 1;
   int64_t columnCopies = columns % 32 == 0 ? 2 : 1;
@@ -334,18 +304,21 @@ static void materializeAMX(ModuleOp module, OpBuilder &b, Location loc,
       for (int64_t row = 0; row < rowCopies; ++row) {
         Value coordinate = arith::AddIOp::create(b, loc, rowTiles.getInductionVar(), index(b, loc, row * tileRows));
         Value offset = arith::AddIOp::create(b, loc, reduction.getInductionVar(),
-            arith::MulIOp::create(b, loc, coordinate, index(b, loc, terms)));
-        transfer(module, b, loc, target, leftData, offset, terms * bytesPerElement, row, false,
-                 tileRows, reductionTile * bytesPerElement);
+            arith::MulIOp::create(b, loc, coordinate, lda));
+        loadTile(leftData, leftOrigin, offset, lda, bytesPerElement, row, tileRows,
+                 reductionTile * bytesPerElement);
       }
       for (int64_t column = 0; column < columnCopies; ++column) {
-        Value offset = arith::MulIOp::create(b, loc,
-            arith::DivUIOp::create(b, loc, reduction.getInductionVar(), index(b, loc, group)), index(b, loc, tileColumns));
         Value first = arith::AddIOp::create(b, loc, columnTiles.getInductionVar(), index(b, loc, column * tileColumns));
-        offset = arith::AddIOp::create(b, loc, offset,
-            arith::MulIOp::create(b, loc, first, index(b, loc, terms / group)));
-        transfer(module, b, loc, target, packed, offset, tileColumns * 4, firstB + column, false,
-                 reductionTile / group, tileColumns * 4);
+        Value rowStride = vnni ? ldb : index(b, loc, tileColumns);
+        Value pair = arith::DivUIOp::create(b, loc, reduction.getInductionVar(), index(b, loc, group));
+        Value offset = arith::AddIOp::create(b, loc,
+            arith::MulIOp::create(b, loc, pair, rowStride),
+            arith::MulIOp::create(b, loc, first, index(b, loc, vnni ? 1 : terms / group)));
+        // The packed snapshot is addressed in BF16 elements, the prepared 2D copy in words.
+        if (vnni) offset = arith::MulIOp::create(b, loc, offset, index(b, loc, group));
+        loadTile(packed, rightOrigin, offset, vnni ? arith::MulIOp::create(b, loc, rowStride, index(b, loc, group)).getResult() : rowStride,
+                 vnni ? bytesPerElement : 4, firstB + column, reductionTile / group, tileColumns * 4);
       }
       for (int64_t row = 0; row < rowCopies; ++row)
         for (int64_t column = 0; column < columnCopies; ++column)
@@ -373,11 +346,84 @@ static void materializeAMX(ModuleOp module, OpBuilder &b, Location loc,
           offset = arith::AddIOp::create(b, loc, offset, columnTiles.getInductionVar());
           offset = arith::AddIOp::create(b, loc, offset, index(b, loc, column * tileColumns));
         }
-        transfer(module, b, loc, target, output.data, offset, (tiledOutput ? tileColumns : columns) * 4,
+        transfer(module, b, loc, target, output.data, offset, index(b, loc, (tiledOutput ? tileColumns : columns) * 4), 4,
             firstC + row * columnCopies + column, true);
       }
   }
   intrinsic(module, b, loc, "llvm.x86.tilerelease", {});
+}
+
+static void materializeAMX(ModuleOp module, OpBuilder &b, Location loc,
+                           const weft::X86Target &target, const weft::x86::ArrayStorage &left,
+                           const weft::x86::ArrayStorage &right, const weft::x86::ArrayStorage &output,
+                           int64_t rows, int64_t columns, int64_t terms,
+                           bool integerDot, bool leftUnsigned, bool rightUnsigned, Value rightSnapshot,
+                           bool tiledOutput = false, bool leftReductionFirst = false,
+                           bool rightReductionFirst = false, bool maskInputs = false,
+                           int rightByteShift = -1, Value preparedRight = {}, bool vnni = false) {
+  Value leftData = left.data;
+  if (leftReductionFirst) {
+    // Transpose the immutable snapshot in bounded register rectangles. Reads
+    // stay at the contraction, and no author or externally aliased storage is
+    // changed. Partial snapshots are zeroed within the same transpose.
+    Type element = cast<MemRefType>(left.data.getType()).getElementType();
+    auto allocation = memref::AllocOp::create(b, loc,
+        MemRefType::get({ShapedType::kDynamic}, element), index(b, loc, rows * terms));
+    allocation->setAttr("alignment", b.getI64IntegerAttr(64));
+    allocation->setAttr("weft.x86.matrix_operand", b.getStringAttr("left-reduction-last"));
+    leftData = allocation;
+    int64_t rowPacket = std::gcd(rows, int64_t(8));
+    int64_t termPacket = std::gcd(terms, int64_t(8));
+    auto rowLoop = scf::ForOp::create(b, loc, index(b, loc, 0), index(b, loc, rows), index(b, loc, rowPacket));
+    OpBuilder::InsertionGuard rowGuard(b);
+    b.setInsertionPointToStart(rowLoop.getBody());
+    auto termLoop = scf::ForOp::create(b, loc, index(b, loc, 0), index(b, loc, terms), index(b, loc, termPacket));
+    b.setInsertionPointToStart(termLoop.getBody());
+    Type bits = integerDot ? Type(b.getI8Type()) : Type(b.getI16Type());
+    auto rectangleType = VectorType::get({rowPacket * termPacket}, bits);
+    Value rectangle = arith::ConstantOp::create(b, loc, rectangleType,
+        DenseElementsAttr::get(rectangleType, b.getIntegerAttr(bits, 0)));
+    for (int64_t term = 0; term < termPacket; ++term) {
+      Value k = arith::AddIOp::create(b, loc, termLoop.getInductionVar(), index(b, loc, term));
+      Value offset = arith::AddIOp::create(b, loc,
+          arith::MulIOp::create(b, loc, k, index(b, loc, rows)), rowLoop.getInductionVar());
+      Value payload = vector::LoadOp::create(b, loc, VectorType::get({rowPacket}, element), left.data, offset);
+      payload = maskPayload(b, loc, maskInputs, payload, left, offset);
+      if (!integerDot) payload = arith::BitcastOp::create(b, loc, VectorType::get({rowPacket}, bits), payload);
+      rectangle = vector::InsertStridedSliceOp::create(b, loc, payload, rectangle,
+          ArrayRef<int64_t>{term * rowPacket}, ArrayRef<int64_t>{1});
+    }
+    for (int64_t row = 0; row < rowPacket; ++row) {
+      SmallVector<int64_t> order;
+      for (int64_t term = 0; term < termPacket; ++term) order.push_back(term * rowPacket + row);
+      Value payload = vector::ShuffleOp::create(b, loc, rectangle, rectangle, order);
+      if (!integerDot) payload = arith::BitcastOp::create(b, loc, VectorType::get({termPacket}, element), payload);
+      Value m = arith::AddIOp::create(b, loc, rowLoop.getInductionVar(), index(b, loc, row));
+      Value offset = arith::AddIOp::create(b, loc,
+          arith::MulIOp::create(b, loc, m, index(b, loc, terms)), termLoop.getInductionVar());
+      vector::StoreOp::create(b, loc, payload, leftData, offset);
+    }
+  } else if (maskInputs) {
+    Type element = cast<MemRefType>(left.data.getType()).getElementType();
+    auto allocation = memref::AllocOp::create(b, loc,
+        MemRefType::get({ShapedType::kDynamic}, element), index(b, loc, rows * terms));
+    allocation->setAttr("alignment", b.getI64IntegerAttr(64));
+    leftData = allocation;
+    int64_t packet = std::gcd(rows * terms, int64_t(target.vectorBits / 8));
+    auto loop = scf::ForOp::create(b, loc, index(b, loc, 0), index(b, loc, rows * terms), index(b, loc, packet));
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointToStart(loop.getBody());
+    Value offset = loop.getInductionVar();
+    Value payload = vector::LoadOp::create(b, loc, VectorType::get({packet}, element), left.data, offset);
+    vector::StoreOp::create(b, loc, maskPayload(b, loc, maskInputs, payload, left, offset), leftData, offset);
+  }
+  Value packed = preparedRight ? preparedRight :
+      packAMXRight(b, loc, target, right, columns, terms, integerDot, rightUnsigned,
+                   rightSnapshot, rightReductionFirst, maskInputs, rightByteShift);
+  Value zero = index(b, loc, 0);
+  multiplyTiles(module, b, loc, target, leftData, zero, index(b, loc, terms), packed, zero,
+                index(b, loc, columns), output, rows, columns, terms, integerDot, leftUnsigned,
+                rightUnsigned, tiledOutput, vnni);
   if (maskInputs) return;
   auto valid = scf::ForOp::create(b, loc, index(b, loc, 0), index(b, loc, rows * columns), index(b, loc, 1));
   {
@@ -386,13 +432,27 @@ static void materializeAMX(ModuleOp module, OpBuilder &b, Location loc,
   }
 }
 
+void weft::x86::multiplyPackedBFloat(ModuleOp module, OpBuilder &b, Location loc, const X86Target &target,
+                                     Value lhs, Value offA, Value lda, Value rhs, Value offB, Value ldb,
+                                     const ArrayStorage &output, const BrgemmGeometry &geom) {
+  multiplyTiles(module, b, loc, target, lhs, offA, lda, rhs, offB, ldb, output,
+                geom.staticM, geom.staticN, geom.staticK, false, false, false, false, true);
+}
+
+Value weft::x86::packAMXBFloat(OpBuilder &b, Location loc, const X86Target &target,
+                               const ArrayStorage &right, int64_t columns, int64_t terms,
+                               bool rightReductionFirst) {
+  return packAMXRight(b, loc, target, right, columns, terms, false, false, {},
+                      rightReductionFirst, false, -1);
+}
+
 void weft::x86::materializeAMXBFloat(ModuleOp module, OpBuilder &b, Location loc,
                                     const X86Target &target, const ArrayStorage &left,
                                     const ArrayStorage &right, const ArrayStorage &output,
                                     int64_t rows, int64_t columns, int64_t terms,
-                                    bool leftReductionFirst, bool rightReductionFirst) {
+                                    bool leftReductionFirst, Value preparedRight, bool vnni) {
   materializeAMX(module, b, loc, target, left, right, output, rows, columns, terms, false, false, false, {},
-                 false, leftReductionFirst, rightReductionFirst);
+                 false, leftReductionFirst, false, false, -1, preparedRight, vnni);
 }
 
 void weft::x86::materializeAMXInteger(ModuleOp module, OpBuilder &b, Location loc,

@@ -480,6 +480,60 @@ def test_canonical_bfloat_arithmetic_preserves_rounding(tmp_path):
     assert np.isnan((output[~finite].astype(np.uint32) << 16).view(np.float32)).all()
 
 
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("ftz", [False, True])
+def test_amx_bfloat_subnormal_contract(tmp_path, packed, ftz):
+    import triton_weft
+    from triton_weft import cpu
+    from triton_weft.language import View, bf16
+
+    from weft_core.target import native_capabilities
+    if "amx-bf16" not in native_capabilities().get("native_matrix_extensions", {}):
+        pytest.skip("requires AMX-BF16")
+    target = cpu.target("x86-amx")
+
+    def types(dtype, shape, axes):
+        enc = f'!weft_kernel.encoding<"{dtype}","dense","dense.{dtype}",[]>'
+        return f'!weft_kernel.view<{enc},{shape},{axes}>', f'!weft_kernel.value<{dtype},{shape},{axes}>'
+
+    m, n, k = 80, 80, 64
+    av, a = types("bf16", [m, k//2, 2] if packed else [m, k], [1, 3, 4] if packed else [1, 3])
+    bv, b = types("bf16", [k//2, n, 2] if packed else [k, n], [3, 2, 4] if packed else [3, 2])
+    cv, c = types("f32", [m, n], [1, 2])
+    path = tmp_path / "native_bfloat.weftir"
+    path.write_text(f'''module {{
+      "weft_kernel.kernel"() <{{sym_name="bf16_panel",source="BF16 panel",arg_names=["A","B","C"],
+          arg_access=["read","read","write"],arg_alias_sets=array<i64:0,1,2>,shape_symbols=[]}}> ({{
+      ^bb0(%a:{av},%b:{bv},%c:{cv}):
+        %root="weft_kernel.root_domain"():()->!weft_kernel.domain<"root",0,-1,0,"root","exact">
+        %x="weft_kernel.admit"(%a):({av})->{a}
+        %y="weft_kernel.admit"(%b):({bv})->{b}
+        %z="weft_kernel.outer_contract"(%x,%y) <{{acc_type=f32,over=array<i64:{'3,4' if packed else '3'}>,
+          allow_subnormal_ftz={str(ftz).lower()}}}>:({a},{b})->{c}
+        "weft_kernel.commit"(%z,%c):({c},{cv})->()
+        "weft_kernel.return"():()->()
+      }}):()->()
+    }}''')
+    kernel = triton_weft.compile(str(path), target=target, options={"num_cpu_threads": 1})
+    assert "llvm.x86.tdpbf16ps" in kernel.asm["llir"]
+    # Distinct K pairs and columns discriminate the VNNI row stride. Scale a
+    # BF16 subnormal to a normal F32 result to distinguish FTZ from strict.
+    left = np.zeros((m, k), np.uint16)
+    left[np.arange(m), np.arange(m) % k] = 1
+    left[np.arange(0, m, 2), np.arange(0, m, 2) % k] = 0x3f80
+    right = (np.float32(2.0**64) * (1 + np.indices((k, n)).sum(0) % 31)).astype(np.float32)
+    expected = np.zeros((m, n), np.float32) if ftz else np.ldexp(right[np.arange(m) % k], -133)
+    expected[::2] = right[np.arange(0, m, 2) % k]
+    bits = (right.view(np.uint32) >> 16).astype(np.uint16)
+    if packed:
+        left = left.reshape(m, k//2, 2)
+        bits = bits.reshape(k//2, 2, n).transpose(0, 2, 1).copy()
+    out = np.empty_like(expected)
+    kernel[(1,)](View(left, encoding=bf16, shape=left.shape),
+                 View(bits, encoding=bf16, shape=bits.shape), out)
+    np.testing.assert_array_equal(out, expected)
+
+
 @pytest.mark.parametrize("precision", ["bf16", "f16"])
 @pytest.mark.parametrize("transpose_rhs", [False, True])
 @pytest.mark.parametrize("masked_tail", [False, True])

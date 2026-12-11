@@ -26,7 +26,7 @@ struct BrgemmOperand {
   mlir::Value laneValidity{};
 };
 
-mlir::LogicalResult materializeOneDNNBrgemm(
+mlir::LogicalResult materializePanelContraction(
     mlir::ModuleOp module, mlir::OpBuilder &b, mlir::Location loc,
     const X86Target &target, ContractionEngine engine,
     const BrgemmGeometry &geom, const BrgemmOperand &lhs,

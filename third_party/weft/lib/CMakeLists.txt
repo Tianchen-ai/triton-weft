@@ -30,10 +30,12 @@ set_target_properties(WeftX86Platform PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_definitions(WeftX86Platform PUBLIC WEFT_RELEASE_VERSION="${WEFT_RELEASE_VERSION}")
 target_compile_definitions(WeftX86Platform PRIVATE
   WEFT_ONEDNN_HEADER_AVAILABLE=${WEFT_ONEDNN_HEADER_AVAILABLE}
-  WEFT_ONEDNN_ROOT_DIR="${WEFT_ONEDNN_ROOT}"
-  WEFT_ONEDNN_LIBRARY_PATH="${WEFT_ONEDNN_LIBRARY_PATH}")
+  WEFT_ONEDNN_BUILD_ROOT="${_dnnl_root}")
 if(WEFT_ONEDNN_HEADER_AVAILABLE)
-  target_include_directories(WeftX86Platform SYSTEM PRIVATE "${WEFT_ONEDNN_ROOT}/include")
+  target_include_directories(WeftX86Platform SYSTEM PRIVATE "${WEFT_ONEDNN_INCLUDE}")
+  if(TARGET weft_onednn)
+    add_dependencies(WeftX86Platform weft_onednn)
+  endif()
 endif()
 target_link_libraries(WeftX86Platform PUBLIC ${CMAKE_DL_LIBS})
 if(LLVM_LINK_LLVM_DYLIB)

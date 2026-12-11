@@ -102,10 +102,15 @@ OneDNNBrgemmInfo runOneDNNProbe() {
 #if defined(__linux__) && defined(__x86_64__) && defined(WEFT_ONEDNN_HEADER_AVAILABLE) && \
     WEFT_ONEDNN_HEADER_AVAILABLE && defined(DNNL_EXPERIMENTAL_UKERNEL)
   const char *envRoot = std::getenv("WEFT_ONEDNN_ROOT");
-  std::string root = (envRoot && *envRoot) ? std::string(envRoot) : std::string(WEFT_ONEDNN_ROOT_DIR);
-  if (root.empty()) {
-    info.reason = "set WEFT_ONEDNN_ROOT to a oneDNN ukernel installation";
-    return info;
+  std::string root = WEFT_ONEDNN_BUILD_ROOT;
+  Dl_info module;
+  if (envRoot && *envRoot) {
+    root = envRoot;
+  } else if (dladdr(reinterpret_cast<void *>(&runOneDNNProbe), &module)) {
+    llvm::SmallString<256> sibling(llvm::sys::path::parent_path(module.dli_fname));
+    llvm::sys::path::append(sibling, "libdnnl.so.3");
+    if (llvm::sys::fs::exists(sibling))
+      root = llvm::sys::path::parent_path(llvm::sys::path::parent_path(sibling)).str();
   }
   info.root = root;
   llvm::SmallString<256> headerPath(root);
@@ -124,19 +129,13 @@ OneDNNBrgemmInfo runOneDNNProbe() {
       break;
     }
   }
-  if (libPath.empty() && !(envRoot && *envRoot) && std::strlen(WEFT_ONEDNN_LIBRARY_PATH) > 0 &&
-      llvm::sys::fs::exists(WEFT_ONEDNN_LIBRARY_PATH)) {
-    libPath = WEFT_ONEDNN_LIBRARY_PATH;
-  }
   if (libPath.empty()) {
     info.reason = "libdnnl shared library not found under " + root;
     return info;
   }
   info.library = libPath;
 
-  // Check build-time SEQ runtime configuration from the matched installation header.
-  llvm::SmallString<256> configPath(root);
-  llvm::sys::path::append(configPath, "include", "oneapi", "dnnl", "dnnl_config.h");
+  // Check both the compiler headers and the loaded DSO (including overrides).
 #if DNNL_CPU_RUNTIME == DNNL_RUNTIME_SEQ
   info.runtime = "SEQ";
 #else
@@ -173,6 +172,11 @@ OneDNNBrgemmInfo runOneDNNProbe() {
   if (!ver) {
     dlclose(handle);
     info.reason = "dnnl_version() returned null";
+    return info;
+  }
+  if (ver->cpu_runtime != DNNL_RUNTIME_SEQ) {
+    dlclose(handle);
+    info.reason = "loaded oneDNN CPU runtime must be SEQ";
     return info;
   }
   info.major = ver->major;

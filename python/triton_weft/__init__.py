@@ -4,7 +4,7 @@ try:
 
     __version__ = _pkg_version("triton-weft")
 except Exception:
-    __version__ = "0.2.0"
+    __version__ = "0.2.1"
 from ._weft_version import __version__ as __weft_version__
 
 # ---------------------------------------

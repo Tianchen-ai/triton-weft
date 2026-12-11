@@ -9,7 +9,7 @@ try:
 
     __version__ = _pkg_version("weft-core")
 except Exception:
-    __version__ = "0.2.0"
+    __version__ = "0.2.1"
 
 
 def sdk_path():

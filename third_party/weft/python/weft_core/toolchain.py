@@ -220,11 +220,12 @@ class Toolchain:
                         raise ValueError("oneDNN kernel requires WEFT_ONEDNN_ROOT or an ABI installation prefix")
                     onednn_inc = Path(onednn_root) / "include"
                     libdirs = [Path(onednn_root) / subdir for subdir in ("lib", "lib64")]
-                    onednn_lib = next((path for path in libdirs if (path / "libdnnl.so").is_file()), None)
+                    onednn_lib = next((path / name for path in libdirs
+                                       for name in ("libdnnl.so.3", "libdnnl.so") if (path / name).is_file()), None)
                     if onednn_lib is None:
-                        raise FileNotFoundError(f"libdnnl.so missing under {onednn_root}/{{lib,lib64}}")
+                        raise FileNotFoundError(f"libdnnl.so.3 missing under {onednn_root}/{{lib,lib64}}")
                     cflags = (*cflags, f"-I{onednn_inc}")
-                    ldflags = (*ldflags, f"-L{onednn_lib}", "-ldnnl", f"-Wl,-rpath,{onednn_lib}")
+                    ldflags = (*ldflags, str(onednn_lib), f"-Wl,-rpath,{onednn_lib.parent}")
             command += [*cflags, str(kernel), str(launcher), "-lm", *ldflags, "-o", str(output)]
             result = subprocess.run(command, capture_output=True, text=True,
                                     env={**os.environ, "TMPDIR": str(root)})

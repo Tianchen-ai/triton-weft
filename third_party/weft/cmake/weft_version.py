@@ -18,7 +18,7 @@ def dynamic_metadata(
 ) -> str:
     if field != "version":
         raise ValueError(f"Unsupported dynamic metadata field: {field!r}")
-    base = str((settings or {}).get("version", "0.2.0")).strip()
+    base = str((settings or {}).get("version", "0.2.1")).strip()
     for key in ("CI_RELEASE_BUILD", "RELEASE_BUILD", "WEFT_RELEASE_BUILD"):
         if os.environ.get(key, "").strip() in ("1", "true", "TRUE", "yes", "ON"):
             return base

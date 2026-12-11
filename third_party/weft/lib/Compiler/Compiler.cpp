@@ -557,7 +557,7 @@ int weft_compiler_target_info(const char *query, const char *optionsText, char *
 #ifdef WEFT_RELEASE_VERSION
       facts["weft_version"] = WEFT_RELEASE_VERSION;
 #else
-      facts["weft_version"] = "0.2.0";
+      facts["weft_version"] = "0.2.1";
 #endif
       output = std::move(facts);
 #endif

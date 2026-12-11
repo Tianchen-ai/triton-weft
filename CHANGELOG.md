@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Bundle the oneDNN SEQ BRGeMM ukernels with x86-64 Linux SDKs.
+- Consume native BF16 VNNI panels and honor the contraction's subnormal contract on AMX.
+
 ## 0.2.0
 
 ### Independent `triton_weft` Namespace & Shared `weft-core`

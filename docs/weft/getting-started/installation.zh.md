@@ -3,7 +3,7 @@
 产品构建 `triton` 发行包，包含语言、原生编译器、CPU 运行时、内核库与 C/C++ SDK。
 Weft 1.0.0 扩展自 Triton 3.8.0，发行包版本为 `3.8.0+weft.1.0.0`。
 
-x86 上需要 BRGeMM 时，在配置 Weft 前将 `WEFT_ONEDNN_ROOT` 指向启用了 experimental ukernels 和 SEQ CPU runtime 的 oneDNN 3.13+ 安装目录。也可向 CMake 传 `-DWEFT_ONEDNN_ROOT=<prefix>`。头文件位于 `include`，共享开发库位于 `lib` 或 `lib64`。部署目录变化时可在运行前用同一环境变量指定新位置。
+weft-core 0.2.1 在 x86-64 Linux 上随包交付 oneDNN。构建时先查找启用了 SEQ 和 experimental ukernel 的 oneDNN 3.13+，缺失时从固定版本的源码构建。可用 `-DWEFT_ONEDNN_ROOT=<prefix>` 指定已有安装，或用 `-DWEFT_ENABLE_ONEDNN=OFF` 构建仅含原生引擎的 SDK。
 
 ## 安装正式发布的 wheel
 

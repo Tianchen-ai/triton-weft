@@ -1,4 +1,5 @@
 #include "Transforms/Contraction/OneDNNContractions.h"
+#include "Transforms/Contraction/AMXContractions.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -409,7 +410,7 @@ bool isAssumedPositive(OpBuilder &b, Value v) {
 
 } // namespace
 
-LogicalResult materializeOneDNNBrgemm(
+LogicalResult materializePanelContraction(
     ModuleOp module, OpBuilder &b, Location loc,
     const X86Target &target, ContractionEngine engine,
     const BrgemmGeometry &geom, const BrgemmOperand &lhs,
@@ -438,6 +439,7 @@ LogicalResult materializeOneDNNBrgemm(
     dtA = dtB = DT_F16;
     dtC = DT_F32;
     break;
+  case ContractionEngine::MatrixBFloat:
   case ContractionEngine::OneDNNBrgemmBF16:
     // Store BF16 payloads as raw i16 words so x86 payload legalization never sees unlowered bf16 memrefs.
     targetAType = targetBType = b.getI16Type();
@@ -682,6 +684,16 @@ LogicalResult materializeOneDNNBrgemm(
     }
 
     auto dispatchWithA = [&](bool ptrA, Value baseA, Value offA, Value ldaVal) {
+      auto multiply = [&](bool ptrB, Value baseB, Value offB, Value strideB) {
+        if (engine == ContractionEngine::MatrixBFloat) {
+          multiplyPackedBFloat(module, b, loc, target, baseA, offA, ldaVal, baseB, offB,
+                               strideB, output, geom);
+          return;
+        }
+        emitBrgemmHelperCall(module, b, loc, target, ptrA, baseA, offA, bytesA,
+                             ptrB, baseB, offB, bytesB, output.data, zeroIdx, bytesC,
+                             M, N, K, ldaVal, strideB, N, dtA, dtB, dtC, accumulate);
+      };
       if (canTryZeroCopyB) {
         const auto &rv = *rhs.view;
         Value bOk;
@@ -711,23 +723,16 @@ LogicalResult materializeOneDNNBrgemm(
         {
           OpBuilder::InsertionGuard bg(b);
           b.setInsertionPointToStart(&bBranch.getThenRegion().front());
-          emitBrgemmHelperCall(module, b, loc, target, ptrA, baseA, offA, bytesA,
-                               true, rv.base, rv.offset, bytesB,
-                               output.data, zeroIdx, bytesC,
-                               M, N, K, ldaVal, bLdb, N, dtA, dtB, dtC, accumulate);
+          multiply(true, rv.base, rv.offset, bLdb);
           b.setInsertionPointToStart(&bBranch.getElseRegion().front());
           auto [localB, localLdb] = materializeLocalB();
-          emitBrgemmHelperCall(module, b, loc, target, ptrA, baseA, offA, bytesA,
-                               false, localB, zeroIdx, bytesB,
-                               output.data, zeroIdx, bytesC,
-                               M, N, K, ldaVal, localLdb, N, dtA, dtB, dtC, accumulate);
+          multiply(false, localB, zeroIdx, localLdb);
         }
+      } else if (engine == ContractionEngine::MatrixBFloat && !rhs.view) {
+        multiply(false, rhs.array.data, zeroIdx, N);
       } else {
         auto [localB, localLdb] = materializeLocalB();
-        emitBrgemmHelperCall(module, b, loc, target, ptrA, baseA, offA, bytesA,
-                             false, localB, zeroIdx, bytesB,
-                             output.data, zeroIdx, bytesC,
-                             M, N, K, ldaVal, localLdb, N, dtA, dtB, dtC, accumulate);
+        multiply(false, localB, zeroIdx, localLdb);
       }
     };
 
