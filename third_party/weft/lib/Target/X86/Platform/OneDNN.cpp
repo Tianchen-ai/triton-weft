@@ -106,8 +106,11 @@ OneDNNBrgemmInfo runOneDNNProbe() {
   Dl_info module;
   if (envRoot && *envRoot) {
     root = envRoot;
-  } else if (dladdr(reinterpret_cast<void *>(&runOneDNNProbe), &module)) {
-    llvm::SmallString<256> sibling(llvm::sys::path::parent_path(module.dli_fname));
+  } else if (dladdr(reinterpret_cast<void *>(&runOneDNNProbe), &module) && module.dli_fname) {
+    llvm::SmallString<256> modulePath;
+    if (llvm::sys::fs::real_path(module.dli_fname, modulePath))
+      modulePath = module.dli_fname;
+    llvm::SmallString<256> sibling(llvm::sys::path::parent_path(modulePath));
     llvm::sys::path::append(sibling, "libdnnl.so.3");
     if (llvm::sys::fs::exists(sibling))
       root = llvm::sys::path::parent_path(llvm::sys::path::parent_path(sibling)).str();
