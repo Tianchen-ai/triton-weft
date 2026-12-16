@@ -1,4 +1,5 @@
 add_mlir_dialect_library(WeftRISCVDialect
+  DISABLE_INSTALL
   RISCVDialect.cpp
   FragmentOps.cpp
   StreamOps.cpp

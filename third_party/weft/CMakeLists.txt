@@ -26,7 +26,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       set(WEFT_INSTALL_ROOT weft_core)
     endif()
     install(DIRECTORY "${WEFT_CORE_SDK}/" DESTINATION ${WEFT_INSTALL_ROOT} USE_SOURCE_PERMISSIONS
-      PATTERN "__pycache__" EXCLUDE PATTERN "_runtime*.so" EXCLUDE)
+      PATTERN "__pycache__" EXCLUDE PATTERN "_runtime*.so" EXCLUDE PATTERN "*.a" EXCLUDE)
     if(EXISTS "${WEFT_CORE_SDK}/bin/clang")
       install(PROGRAMS "${WEFT_CORE_SDK}/bin/clang"
         DESTINATION ${WEFT_INSTALL_ROOT}/bin)
@@ -126,3 +126,13 @@ if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
     DESTINATION "${WEFT_WHEEL_ROOT}/lib/cmake/Weft")
 endif()
 include(cmake/NativeToolchain.cmake)
+if(CMAKE_STRIP AND EXISTS "${CMAKE_STRIP}")
+  install(CODE "file(GLOB _weft_installed_dsos
+      \"\${CMAKE_INSTALL_PREFIX}/${WEFT_INSTALL_ROOT}/lib/libweft_*.so*\"
+      \"\${CMAKE_INSTALL_PREFIX}/weft_core/_runtime*.so\")
+    foreach(_dso \${_weft_installed_dsos})
+      if(EXISTS \"\${_dso}\" AND NOT IS_SYMLINK \"\${_dso}\")
+        execute_process(COMMAND \"${CMAKE_STRIP}\" --strip-unneeded \"\${_dso}\" COMMAND_ERROR_IS_FATAL ANY)
+      endif()
+    endforeach()")
+endif()

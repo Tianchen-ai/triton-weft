@@ -757,3 +757,299 @@ def test_dynamic_brgemm_proves_the_reduction_extent(tmp_path, multiple):
         return
     compiled = triton_weft.compile(str(path), target=target)
     assert "__weft_onednn_brgemm_execute" in compiled.asm["llir"]
+
+
+def test_openmp_rtld_global_libomp5_isolation(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import textwrap
+
+    c_compiler = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+    if c_compiler is None:
+        pytest.skip("requires a host C compiler to build mock libomp.so.5")
+
+    mock_src = tmp_path / "mock_old_omp.c"
+    mock_src.write_text(textwrap.dedent("""\
+        #include <stdlib.h>
+        int weft_mock_omp5_calls = 0;
+        void __kmpc_fork_call(void *loc, int argc, void *microtask, ...) {
+          ++weft_mock_omp5_calls;
+          abort();
+        }
+        int omp_get_max_threads(void) {
+          ++weft_mock_omp5_calls;
+          abort();
+          return 1;
+        }
+    """))
+    mock_dso = tmp_path / "libomp.so.5"
+    subprocess.run(
+        [c_compiler, "-shared", "-fPIC", "-Wl,-soname,libomp.so.5", str(mock_src), "-o", str(mock_dso)],
+        check=True,
+    )
+
+    driver_script = tmp_path / "run_preloaded.py"
+    driver_script.write_text(textwrap.dedent(f"""\
+        from __future__ import annotations
+        import ctypes
+        import os
+        import subprocess
+        from pathlib import Path
+        import numpy as np
+
+        mock = ctypes.CDLL({str(mock_dso)!r}, mode=os.RTLD_GLOBAL)
+
+        import triton_weft
+        import triton_weft.language as tl
+        import weft_core
+        from weft_core import cpu
+        from weft_core.toolchain import Toolchain
+
+        @triton_weft.jit(model="weft")
+        def scale_add(X: tl.View[tl.f32, (N,)], Y: tl.View[tl.f32, (N,)], Out: tl.View[tl.f32, (N,)]):
+            with tl.level.rows(N, group=16) as rows:
+                tl.store(Out[rows], tl.load(X[rows]) * tl.f32(3.0) + tl.load(Y[rows]))
+
+        a = np.arange(64, dtype=np.float32)
+        b = np.full(64, 5.0, dtype=np.float32)
+        out = np.zeros_like(a)
+        scale_add[(2,)](a, b, out)
+        np.testing.assert_allclose(out, a * 3.0 + b)
+
+        target = cpu.target("native")
+        tool = Toolchain.resolve({{}}, target)
+        work = Path({str(tmp_path)!r}) / "omp_dyn"
+        work.mkdir()
+        for rel, src in tool.runtime_files.items():
+            dst = work / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(Path(src).read_bytes())
+        kern_c = work / "dyn_omp.c"
+        kern_c.write_text(
+            "#include <omp.h>\\n"
+            "void run_dyn(int *dst, int n) {{\\n"
+            "  #pragma omp parallel for schedule(dynamic, 1) num_threads(2)\\n"
+            "  for (int i = 0; i < n; ++i) dst[i] = i * 2 + (omp_get_num_threads() >= 1 ? 1 : 0);\\n"
+            "}}\\n"
+        )
+        kern_so = work / "dyn_omp.so"
+        target_flags = [] if target.arch == "x86_64" else [f"-march={{target.march}}", f"-mabi={{target.abi}}"]
+        subprocess.run(
+            [tool.cc, f"--target={{tool.target}}", *target_flags, *tool.cflags,
+             "-O3", "-fPIC", "-shared", "-fopenmp", str(kern_c), *tool.ldflags, "-o", str(kern_so)],
+            check=True,
+        )
+        lib = ctypes.CDLL(str(kern_so), mode=os.RTLD_LOCAL)
+        arr = (ctypes.c_int * 16)()
+        lib.run_dyn(arr, 16)
+        assert list(arr) == [i * 2 + 1 for i in range(16)]
+        assert ctypes.c_int.in_dll(mock, "weft_mock_omp5_calls").value == 0
+    """))
+    env = dict(os.environ)
+    env.pop("WEFT_CORE_CC", None)
+    env.pop("TRITON_WEFT_CC", None)
+    env["TMPDIR"] = str(tmp_path)
+    subprocess.run([sys.executable, str(driver_script)], check=True, env=env)
+
+
+def test_external_weft_core_cc_discovers_and_isolates_openmp(tmp_path):
+    import ctypes
+    import os
+    from pathlib import Path
+    import shutil
+    import struct
+    import subprocess
+    import sys
+    import textwrap
+    import weft_core
+    from weft_core import cpu
+    from weft_core.openmp import _SYMBOL_PREFIX_MAP, _gnu_hash, _sysv_hash
+    from weft_core.toolchain import Toolchain
+
+    pkg = Path(weft_core.__file__).resolve().parent
+    base_tool = Toolchain.resolve({}, cpu.target("native"))
+    src_clang = Path(base_tool.cc).resolve()
+
+    # Locate an OpenMP header and DSO to synthesize a standalone external Clang + ../openmp tree
+    omp_hdr = next((p for p in [pkg / "include" / "omp.h"] if p.is_file()), None)
+    if omp_hdr is None:
+        for flag in base_tool.cflags:
+            if flag.startswith("-I") and (Path(flag[2:]) / "omp.h").is_file():
+                omp_hdr = Path(flag[2:]) / "omp.h"
+                break
+    assert omp_hdr is not None and omp_hdr.is_file()
+
+    assert base_tool.runtime_files, "expected OpenMP runtime_files on resolved native toolchain"
+    src_omp_dso = Path(next(iter(base_tool.runtime_files.values()))).resolve()
+
+    # Reconstruct an unisolated libomp.so (DT_SONAME=libomp.so.5 or libomp.so, __kmpc_* symbols)
+    # so we exercise full external OpenMP discovery + isolation from scratch.
+    raw = bytearray(src_omp_dso.read_bytes())
+    e_shoff = struct.unpack_from("<Q", raw, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", raw, 58)
+    shdrs = [list(struct.unpack_from("<IIQQQQIIQQ", raw, e_shoff + i * e_shentsize)) for i in range(e_shnum)]
+    shstr = bytes(raw[shdrs[e_shstrndx][4]:shdrs[e_shstrndx][4] + shdrs[e_shstrndx][5]])
+    secs = {shstr[s[0]:shstr.find(0, s[0])].decode("latin1"): s for s in shdrs}
+    dynsym_s, dynstr_s, dynamic_s = secs[".dynsym"], secs[".dynstr"], secs[".dynamic"]
+    dynstr = bytearray(raw[dynstr_s[4]:dynstr_s[4] + dynstr_s[5]])
+    read_s = lambda off: dynstr[off:dynstr.find(0, off)].decode("latin1")
+    for pos in range(dynamic_s[4], dynamic_s[4] + dynamic_s[5], 16):
+        d_tag, d_val = struct.unpack_from("<qQ", raw, pos)
+        if d_tag == 0:
+            break
+        if d_tag == 14:
+            sn = read_s(d_val)
+            if sn.startswith("libwmp"):
+                restored_sn = sn.replace("wmp", "omp", 1).encode("latin1")
+                dynstr[d_val:d_val + len(restored_sn)] = restored_sn
+    nsyms = dynsym_s[5] // 24
+    old_vers = [struct.unpack_from("<H", raw, secs[".gnu.version"][4] + i * 2)[0] for i in range(nsyms)] if ".gnu.version" in secs else [0] * nsyms
+    syms = []
+    for i in range(nsyms):
+        sym = list(struct.unpack_from("<IBBHQQ", raw, dynsym_s[4] + i * 24))
+        nm = read_s(sym[0])
+        if sym[3] != 0 and nm:
+            for orig_p, iso_p in _SYMBOL_PREFIX_MAP:
+                if nm.startswith(iso_p):
+                    nm = orig_p + nm[len(iso_p):]
+                    dynstr[sym[0]:sym[0] + len(nm)] = nm.encode("latin1")
+                    break
+        syms.append([i, sym, nm])
+    raw[dynstr_s[4]:dynstr_s[4] + dynstr_s[5]] = dynstr
+    if ".gnu.hash" in secs:
+        gh = secs[".gnu.hash"]
+        nb, symoff, mw, sh2 = struct.unpack_from("<IIII", raw, gh[4])
+        unh, hsh = syms[:symoff], [(_gnu_hash(e[2].encode("latin1")), e) for e in syms[symoff:]]
+        hsh.sort(key=lambda item: item[0] % nb)
+        o2n = {e[0]: idx for idx, e in enumerate(unh)}
+        for idx, (_h, e) in enumerate(hsh, start=symoff):
+            o2n[e[0]] = idx
+        ordered = list(unh) + [e for _h, e in hsh]
+        for ni, (_oi, sym, _nm) in enumerate(ordered):
+            struct.pack_into("<IBBHQQ", raw, dynsym_s[4] + ni * 24, *sym)
+        if ".gnu.version" in secs:
+            for oi, ni in o2n.items():
+                struct.pack_into("<H", raw, secs[".gnu.version"][4] + ni * 2, old_vers[oi])
+        for s in secs.values():
+            if s[1] == 4:
+                for rp in range(s[4], s[4] + s[5], 24):
+                    _ro, ri, _ra = struct.unpack_from("<QQq", raw, rp)
+                    if ri >> 32:
+                        struct.pack_into("<Q", raw, rp + 8, (o2n[ri >> 32] << 32) | (ri & 0xFFFFFFFF))
+        bloom, buckets, chains = [0] * mw, [0] * nb, []
+        for idx, (h, _e) in enumerate(hsh, start=symoff):
+            bloom[(h // 64) % mw] |= (1 << (h % 64)) | (1 << ((h >> sh2) % 64))
+            if buckets[h % nb] == 0:
+                buckets[h % nb] = idx
+            chains.append(h & ~1)
+        for idx in range(len(chains)):
+            if idx + 1 == len(chains) or (hsh[idx + 1][0] % nb) != (hsh[idx][0] % nb):
+                chains[idx] |= 1
+        p = gh[4] + 16
+        for w in bloom:
+            struct.pack_into("<Q", raw, p, w); p += 8
+        for b in buckets:
+            struct.pack_into("<I", raw, p, b); p += 4
+        for c in chains:
+            struct.pack_into("<I", raw, p, c); p += 4
+
+    ext_root = tmp_path / "ext_sdk"
+    ext_llvm = ext_root / "llvm"
+    ext_omp = ext_root / "openmp"
+    (ext_llvm / "bin").mkdir(parents=True)
+    try:
+        os.link(src_clang, ext_llvm / "bin" / "clang")
+    except OSError:
+        shutil.copy2(src_clang, ext_llvm / "bin" / "clang")
+    if (src_clang.parent.parent / "lib" / "clang").is_dir():
+        (ext_llvm / "lib").mkdir(parents=True)
+        (ext_llvm / "lib" / "clang").symlink_to(src_clang.parent.parent / "lib" / "clang")
+    (ext_omp / "include").mkdir(parents=True)
+    (ext_omp / "lib").mkdir(parents=True)
+    shutil.copyfile(omp_hdr, ext_omp / "include" / "omp.h")
+    (ext_omp / "lib" / "libomp.so").write_bytes(raw)
+    (ext_omp / "lib" / "libomp.so").chmod(0o755)
+
+    c_compiler = shutil.which("gcc") or shutil.which("cc") or str(src_clang)
+    mock_src = tmp_path / "mock_omp5.c"
+    mock_src.write_text("void abort(void); void __kmpc_fork_call(void *l, int n, void *fn, ...) { abort(); }\n")
+    mock_dso = tmp_path / "libomp.so.5"
+    subprocess.run([c_compiler, "-shared", "-fPIC", "-Wl,-soname,libomp.so.5", str(mock_src), "-o", str(mock_dso)], check=True)
+
+    sub = tmp_path / "check_ext_cc.py"
+    sub.write_text(textwrap.dedent(f"""\
+        import ctypes, os, subprocess
+        from pathlib import Path
+        ctypes.CDLL({str(mock_dso)!r}, mode=os.RTLD_GLOBAL)
+        from weft_core import cpu
+        from weft_core.toolchain import Toolchain
+
+        target = cpu.target("native")
+        tool = Toolchain.resolve({{}}, target)
+        assert f"-I{{Path({str(ext_omp / 'include')!r}).resolve()}}" in tool.cflags
+        assert any(k.startswith("lib/libwmp.so") for k in tool.runtime_files), tool.runtime_files
+        assert tool.identity["openmp_header"]["path"] == str(Path({str(ext_omp / 'include' / 'omp.h')!r}).resolve())
+        assert any(k.startswith("lib/libwmp.so") for k in tool.identity["runtime_files"])
+
+        work = Path({str(tmp_path)!r}) / "ext_run"
+        work.mkdir()
+        kern_c = work / "k.c"
+        kern_c.write_text(
+            "#include <omp.h>\\n"
+            "void run_ext(int *dst, int n) {{\\n"
+            "  #pragma omp parallel for schedule(dynamic, 1) num_threads(2)\\n"
+            "  for (int i = 0; i < n; ++i) dst[i] = i + 10;\\n"
+            "}}\\n"
+        )
+        kern_so = work / "k.so"
+        target_flags = [] if target.arch == "x86_64" else [f"-march={{target.march}}", f"-mabi={{target.abi}}"]
+        subprocess.run(
+            [tool.cc, f"--target={{tool.target}}", *target_flags, *tool.cflags,
+             "-O3", "-fPIC", "-shared", "-fopenmp", str(kern_c), *tool.ldflags, "-o", str(kern_so)],
+            check=True,
+        )
+        lib = ctypes.CDLL(str(kern_so), mode=os.RTLD_LOCAL)
+        arr = (ctypes.c_int * 8)()
+        lib.run_ext(arr, 8)
+        assert list(arr) == [10, 11, 12, 13, 14, 15, 16, 17]
+    """))
+    env = dict(os.environ)
+    env["WEFT_CORE_CC"] = str(ext_llvm / "bin" / "clang")
+    env["WEFT_CACHE_DIR"] = str(tmp_path / "weft_cache")
+    env["TMPDIR"] = str(tmp_path)
+    subprocess.run([sys.executable, str(sub)], check=True, env=env)
+
+
+def test_bundled_toolchain_intrinsic_and_standard_headers(tmp_path):
+    import subprocess
+    from weft_core import cpu
+    from weft_core.toolchain import Toolchain
+
+    target = cpu.target("native")
+    tool = Toolchain.resolve({}, target)
+    arch_headers = (
+        "#include <immintrin.h>\n#include <x86intrin.h>\n"
+        if target.arch == "x86_64"
+        else "#include <riscv_vector.h>\n"
+    )
+    src = tmp_path / "headers_check.c"
+    src.write_text(
+        arch_headers
+        + "#include <omp.h>\n"
+        + "#include <stddef.h>\n"
+        + "#include <stdint.h>\n"
+        + "#include <stdbool.h>\n"
+        + "#include <float.h>\n"
+        + "#include <limits.h>\n"
+        + "#include <stdarg.h>\n"
+        + "#include <stdatomic.h>\n"
+        + "int weft_header_probe(void) { return omp_get_max_threads() >= 1; }\n"
+    )
+    target_flags = [] if target.arch == "x86_64" else [f"-march={target.march}", f"-mabi={target.abi}"]
+    subprocess.run(
+        [tool.cc, f"--target={tool.target}", *target_flags, *tool.cflags,
+         "-std=gnu11", "-O2", "-fPIC", "-fopenmp", "-c", str(src), "-o", str(tmp_path / "headers_check.o")],
+        check=True,
+    )

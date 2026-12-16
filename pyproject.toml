@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT AND Apache-2.0"}
 dependencies = [
-    "weft-core>=0.2.0,<0.3",
+    "weft-core>=0.2.1,<0.3",
 ]
 
 [project.urls]

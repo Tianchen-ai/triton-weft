@@ -2,8 +2,10 @@
 
 ## 0.2.1
 
-- Bundle the oneDNN SEQ BRGeMM ukernels with x86-64 Linux SDKs.
-- Consume native BF16 VNNI panels and honor the contraction's subnormal contract on AMX.
+- Bundle oneDNN 3.13.4 (`SEQ` CPU runtime, experimental BRGeMM ukernels) in x86-64 Linux `weft-core` wheels and auto-discover the packaged headers and `libdnnl.so.3` without requiring `WEFT_ONEDNN_ROOT`.
+- Consume pre-packed 3D BF16 VNNI panels directly in x86 AMX `MatrixBFloat` contractions and skip subnormal input guards when `allow_subnormal_ftz` is enabled.
+- Isolate Weft's OpenMP runtime (`libwmp.so` distinct `DT_SONAME` and link-time symbol redirection) so preloaded `RTLD_GLOBAL` `libomp.so.5` libraries (such as PyTorch's OpenMP runtime) cannot hijack `__kmpc_*` symbol resolution or fail on `__kmpc_dispatch_deinit`, and auto-discover matching `omp.h`/`libomp` for external `WEFT_CORE_CC` compilers.
+- Strip staged toolchain/runtime ELF binaries, prune non-target Clang resource headers, and trim non-ukernel oneDNN GEMM archives so both `x86_64` (with oneDNN) and `riscv64` `weft-core` wheels stay well within PyPI's 100 MiB distribution limit.
 
 ## 0.2.0
 

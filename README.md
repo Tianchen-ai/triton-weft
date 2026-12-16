@@ -37,7 +37,7 @@ control, source reuse and complete llama.cpp inference. **[Triton–Weft Bench](
 provides the workloads, references, reproduction commands and
 [complete paper figure gallery](https://tianchen-ai.github.io/triton-weft-bench/paper/gallery/).
 
-The PyPI distributions are **`triton-weft==0.2.0`** and **`weft-core==0.2.0`**
+The PyPI distributions are **`triton-weft==0.2.1`** and **`weft-core==0.2.1`**
 (`manylinux_2_28_x86_64` for CPython 3.10–3.13 and `manylinux_2_38_riscv64` for
 CPython 3.10–3.11, based on upstream Triton **3.8.0**); `triton_weft.__version__`
 and `weft_core.__version__` report the installed release.

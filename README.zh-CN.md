@@ -28,7 +28,7 @@ Triton–Weft 在独立的 `triton_weft` 命名空间中实现这一模型，可
 **[Triton–Weft Bench](https://github.com/Tianchen-ai/triton-weft-bench)** 提供工作负载、
 参考实现、复现命令与[完整论文图集](https://tianchen-ai.github.io/triton-weft-bench/zh-CN/paper/gallery/)。
 
-PyPI 发行包为 **`triton-weft==0.2.0`** 与 **`weft-core==0.2.0`**（基于上游 Triton
+PyPI 发行包为 **`triton-weft==0.2.1`** 与 **`weft-core==0.2.1`**（基于上游 Triton
 **3.8.0**，提供 x86_64 `manylinux_2_28_x86_64` CPython 3.10–3.13 与 `riscv64`
 `manylinux_2_38_riscv64` CPython 3.10–3.11 预编译包）；`triton_weft.__version__`
 与 `weft_core.__version__` 标识当前安装版本。

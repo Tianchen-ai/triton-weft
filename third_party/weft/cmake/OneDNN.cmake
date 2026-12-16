@@ -65,15 +65,23 @@ if(NOT _dnnl_root)
       -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
       -DDNNL_CPU_RUNTIME=SEQ -DDNNL_GPU_RUNTIME=NONE -DDNNL_EXPERIMENTAL_UKERNEL=ON
       -DONEDNN_BUILD_GRAPH=OFF -DDNNL_BUILD_TESTS=OFF -DDNNL_BUILD_EXAMPLES=OFF
-      -DDNNL_ARCH_OPT_FLAGS= -DDNNL_ENABLE_PRIMITIVE=MATMUL)
+      -DDNNL_ARCH_OPT_FLAGS= -DDNNL_ENABLE_PRIMITIVE=MATMUL
+      -DDNNL_ENABLE_WORKLOAD=INFERENCE -DONEDNN_ENABLE_GEMM_KERNELS_ISA=NONE
+      -DDNNL_ENABLE_JIT_PROFILING=OFF -DDNNL_ENABLE_ITT_TASKS=OFF
+      "-DCMAKE_C_FLAGS=-ffunction-sections -fdata-sections"
+      "-DCMAKE_CXX_FLAGS=-ffunction-sections -fdata-sections"
+      -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--gc-sections)
   set(_dnnl_so "${_dnnl_root}/lib/libdnnl.so.3")
   set(_dnnl_notices "${_dnnl_root}/share/doc/dnnl/LICENSE" "${_dnnl_root}/share/doc/dnnl/THIRD-PARTY-PROGRAMS")
 endif()
 set(WEFT_ONEDNN_HEADER_AVAILABLE 1)
 set(WEFT_ONEDNN_INCLUDE "${_dnnl_root}/include")
-# Dereference the SONAME symlink. Wheels do not preserve symlinks.
+# Dereference the SONAME symlink and strip unneeded symbol tables in the staged copy.
 install(CODE "file(REAL_PATH \"${_dnnl_so}\" dso)
-  file(INSTALL DESTINATION \"\${CMAKE_INSTALL_PREFIX}/${WEFT_INSTALL_ROOT}/lib\"
-       TYPE FILE RENAME libdnnl.so.3 FILES \"\${dso}\")")
+  set(_dst \"\${CMAKE_INSTALL_PREFIX}/${WEFT_INSTALL_ROOT}/lib\")
+  file(INSTALL DESTINATION \"\${_dst}\" TYPE FILE RENAME libdnnl.so.3 FILES \"\${dso}\")
+  if(NOT \"${CMAKE_STRIP}\" STREQUAL \"\" AND EXISTS \"${CMAKE_STRIP}\")
+    execute_process(COMMAND \"${CMAKE_STRIP}\" --strip-unneeded \"\${_dst}/libdnnl.so.3\" COMMAND_ERROR_IS_FATAL ANY)
+  endif()")
 install(DIRECTORY "${WEFT_ONEDNN_INCLUDE}/oneapi/dnnl" DESTINATION "${WEFT_INSTALL_ROOT}/include/oneapi")
 install(FILES ${_dnnl_notices} DESTINATION "${WEFT_INSTALL_ROOT}/licenses/onednn")

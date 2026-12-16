@@ -6,8 +6,8 @@ target_include_directories(WeftRuntime PUBLIC
   $<BUILD_INTERFACE:${WEFT_SOURCE_DIR}/runtime/include>
   $<INSTALL_INTERFACE:${WEFT_INSTALL_ROOT}/include>)
 target_include_directories(WeftRuntime SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-target_compile_options(WeftRuntime PRIVATE -fexceptions -fvisibility=hidden -Wall -Wextra -Werror)
-target_link_options(WeftRuntime PRIVATE "LINKER:--exclude-libs,ALL")
+target_compile_options(WeftRuntime PRIVATE -fexceptions -fvisibility=hidden -ffunction-sections -fdata-sections -Wall -Wextra -Werror)
+target_link_options(WeftRuntime PRIVATE "LINKER:--exclude-libs,ALL" "LINKER:--gc-sections")
 set_target_properties(WeftRuntime PROPERTIES OUTPUT_NAME weft_runtime
   EXPORT_NAME Runtime BUILD_WITH_INSTALL_RPATH TRUE
   INSTALL_RPATH "$ORIGIN" INSTALL_RPATH_USE_LINK_PATH FALSE)
