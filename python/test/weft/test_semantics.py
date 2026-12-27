@@ -1,4 +1,6 @@
 """Source semantics regressions independent of the benchmark harness."""
+from __future__ import annotations
+
 import numpy as np
 import pytest
 
@@ -757,3 +759,286 @@ def test_dynamic_brgemm_proves_the_reduction_extent(tmp_path, multiple):
         return
     compiled = triton_weft.compile(str(path), target=target)
     assert "__weft_onednn_brgemm_execute" in compiled.asm["llir"]
+
+
+def _emit_rvv_v100_c(fn, *, options=None):
+    from dataclasses import asdict
+    from triton_weft import cpu
+    from triton_weft.backends.weft.compiler import WeftBackend
+    from triton_weft.compiler import ASTSource
+    from weft_core import compiler as weft_c
+    from weft_core.options import WeftOptions
+
+    target = cpu.target("rvv-v100")
+    backend = WeftBackend(target)
+    opts = WeftOptions(
+        matrix_extension=target.matrix_extension,
+        data_cache=target.data_cache,
+        **(options or {}),
+    )
+    src = ASTSource(fn, {}, {})
+    ctx = backend.create_context()
+    module = src.make_ir(
+        target, opts, backend.get_codegen_implementation(opts), backend.get_module_map(), ctx
+    )
+    bindings = asdict(opts)
+    bindings["meta"] = {}
+    bindings.update(
+        march=target.march, abi=target.abi, vlen_bits=target.vlen_bits, arch=target.arch
+    )
+    physical, _ = weft_c.lower(module, bindings)
+    emitted = weft_c.emit(physical)
+    c_source = emitted["intrinsic_c"]
+    return str(physical), c_source[c_source.index("__attribute__((aligned"):]
+
+
+def test_riscv_bitplane_merge_masked_add_sub_lowering():
+    import triton_weft
+    import triton_weft.language as tl
+    from triton_weft.integrations import ggml_formats
+
+    @triton_weft.encoding
+    class BitplaneBlock32:
+        layout = (tl.bitorder.lsb_first, tl.byteorder.little)
+        alignment = 2
+        elements = 32
+        d: tl.f16
+        qh: tl.u1[32] @ tl.grouped(elements=8) @ tl.bit_layers(elements=1, order=tl.lo_first)
+        q: tl.u4[32] @ tl.grouped(elements=32) @ tl.bit_layers(elements=16, order=tl.lo_first)
+
+    @triton_weft.encoding
+    class BitplaneBlock256:
+        layout = (tl.bitorder.lsb_first, tl.byteorder.little)
+        alignment = 2
+        elements = 256
+        hmask: tl.u1[256] @ tl.grouped(elements=8) @ tl.bit_layers(elements=1, order=tl.lo_first)
+        qs: tl.u2[256] @ tl.grouped(elements=128) @ tl.bit_layers(elements=32, order=tl.lo_first)
+        d: tl.f16
+
+    @triton_weft.jit(model="weft")
+    def dequant_sub_i32(W: tl.View[BitplaneBlock32, (K,)], Y: tl.View[tl.f32, (K,)]):
+        with tl.level.blocks(K, extent=32) as kb:
+            w = tl.load(W[kb])
+            q = tl.i32(w.q) - (tl.i32(w.qh) << tl.i32(4))
+            tl.store(Y[kb], tl.f32(q) * tl.f32(w.d))
+
+    @triton_weft.jit(model="weft")
+    def vecdot_sub_i8(
+        W: tl.View[BitplaneBlock32, (K,)],
+        X: tl.View[ggml_formats.Q8_0, (K,)],
+        Y: tl.View[tl.f32, (1,)],
+    ):
+        acc = tl.f32(0.0)
+        with tl.level.blocks(K, extent=32) as kb:
+            w = tl.load(W[kb])
+            x = tl.load(X[kb])
+            q = tl.i8(w.q) - (tl.i8(w.qh) << tl.i8(4))
+            acc += (tl.f32(w.d) * tl.f32(x.d)) * tl.f32(
+                tl.reduce_dot(q, x.q, over="k", acc_dtype=tl.i32)
+            )
+        tl.store(Y[0], acc)
+
+    @triton_weft.jit(model="weft")
+    def vecdot_add_mul_i8(
+        W: tl.View[BitplaneBlock32, (K,)],
+        X: tl.View[ggml_formats.Q8_0, (K,)],
+        Y: tl.View[tl.f32, (1,)],
+    ):
+        acc = tl.f32(0.0)
+        with tl.level.blocks(K, extent=32) as kb:
+            w = tl.load(W[kb])
+            x = tl.load(X[kb])
+            q = tl.i8(w.q) + tl.i8(w.qh) * tl.i8(16)
+            acc += (tl.f32(w.d) * tl.f32(x.d)) * tl.f32(
+                tl.reduce_dot(q, x.q, over="k", acc_dtype=tl.i32)
+            )
+        tl.store(Y[0], acc)
+
+    @triton_weft.jit(model="weft")
+    def vecdot_rev_sub_i8(
+        W: tl.View[BitplaneBlock32, (K,)],
+        X: tl.View[ggml_formats.Q8_0, (K,)],
+        Y: tl.View[tl.f32, (1,)],
+    ):
+        acc = tl.f32(0.0)
+        with tl.level.blocks(K, extent=32) as kb:
+            w = tl.load(W[kb])
+            x = tl.load(X[kb])
+            # Non-commutative: (bit << 4) - q is NOT masked vsub_vx_mu(q, 16).
+            q = (tl.i8(w.qh) << tl.i8(4)) - tl.i8(w.q)
+            acc += (tl.f32(w.d) * tl.f32(x.d)) * tl.f32(
+                tl.reduce_dot(q, x.q, over="k", acc_dtype=tl.i32)
+            )
+        tl.store(Y[0], acc)
+
+    @triton_weft.jit(model="weft")
+    def vecdot_subtile_u1_256(
+        W: tl.View[BitplaneBlock256, (K,)],
+        X: tl.View[ggml_formats.Q8_K, (K,)],
+        Y: tl.View[tl.f32, (1,)],
+    ):
+        acc = tl.f32(0.0)
+        with tl.level.blocks(K, extent=256) as kb:
+            w = tl.load(W[kb])
+            x = tl.load(X[kb])
+            s = tl.i32(0)
+            with tl.level.subtiles(kb, extent=32) as sub:
+                q = tl.i8(w.qs[sub]) - (tl.i8(w.hmask[sub]) << tl.i8(2))
+                s += tl.reduce_dot(q, x.q[sub], over="k", acc_dtype=tl.i32)
+            acc += (tl.f32(w.d) * tl.f32(x.ds)) * tl.f32(s)
+        tl.store(Y[0], acc)
+
+    _, c_i32 = _emit_rvv_v100_c(dequant_sub_i32, options={"lmul_eighths": 32})
+    assert "__riscv_vlm_v_b8(" in c_i32
+    assert "__riscv_vsub_vx_i32m4_mu(" in c_i32
+    assert "__riscv_vmerge_vxm_" not in c_i32
+    assert "__riscv_vsll_vx_" not in c_i32
+
+    _, c_sub = _emit_rvv_v100_c(vecdot_sub_i8)
+    assert "__riscv_vlm_v_b8(" in c_sub
+    assert "__riscv_vsub_vx_i8m1_mu(" in c_sub
+    assert "__riscv_vmerge_vxm_" not in c_sub
+    assert "__riscv_vsll_vx_" not in c_sub
+
+    _, c_add = _emit_rvv_v100_c(vecdot_add_mul_i8)
+    assert "__riscv_vlm_v_b8(" in c_add
+    assert "__riscv_vadd_vx_i8m1_mu(" in c_add
+    assert "__riscv_vmerge_vxm_" not in c_add
+
+    _, c_rev = _emit_rvv_v100_c(vecdot_rev_sub_i8)
+    assert "__riscv_vsub_vx_i8m1_mu(" not in c_rev
+
+    _, c_256 = _emit_rvv_v100_c(vecdot_subtile_u1_256)
+    assert "__riscv_vlm_v_b8(" in c_256
+    assert "__riscv_vlm_v_b32(" not in c_256
+    assert "__riscv_vsub_vx_i8m1_mu(" in c_256
+    assert "__riscv_vmerge_vxm_" not in c_256
+
+
+def test_riscv_unsigned_bitmask_dot_reduction_lowering():
+    import triton_weft
+    import triton_weft.language as tl
+    from triton_weft.integrations import ggml_formats
+
+    @triton_weft.encoding
+    class BitmaskBlock32:
+        layout = (tl.bitorder.lsb_first, tl.byteorder.little)
+        alignment = 2
+        elements = 32
+        d: tl.f16
+        qh: tl.u1[32] @ tl.grouped(elements=8) @ tl.bit_layers(elements=1, order=tl.lo_first)
+        q: tl.u4[32] @ tl.grouped(elements=32) @ tl.bit_layers(elements=16, order=tl.lo_first)
+
+    @triton_weft.jit(model="weft")
+    def mask_dot_single(
+        W: tl.View[BitmaskBlock32, (K,)],
+        X: tl.View[ggml_formats.Q8_0, (K,)],
+        Y: tl.View[tl.f32, (1,)],
+    ):
+        acc = tl.f32(0.0)
+        with tl.level.blocks(K, extent=32) as kb:
+            w = tl.load(W[kb])
+            x = tl.load(X[kb])
+            hi = tl.reduce_dot(tl.i8(w.qh), x.q, over="k", acc_dtype=tl.i32)
+            acc += (tl.f32(w.d) * tl.f32(x.d)) * tl.f32(hi)
+        tl.store(Y[0], acc)
+
+    @triton_weft.jit(model="weft")
+    def mask_dot_fused(
+        W: tl.View[BitmaskBlock32, (K,)],
+        X: tl.View[ggml_formats.Q8_0, (K,)],
+        Y: tl.View[tl.f32, (1,)],
+    ):
+        acc = tl.f32(0.0)
+        with tl.level.blocks(K, extent=32) as kb:
+            w = tl.load(W[kb])
+            x = tl.load(X[kb])
+            lo = tl.reduce_dot(tl.i8(w.q), x.q, over="k", acc_dtype=tl.i32)
+            hi = tl.reduce_dot(tl.i8(w.qh), x.q, over="k", acc_dtype=tl.i32)
+            acc += (tl.f32(w.d) * tl.f32(x.d)) * tl.f32(lo - (hi << tl.i32(4)))
+        tl.store(Y[0], acc)
+
+    _, c_single = _emit_rvv_v100_c(mask_dot_single)
+    assert "__riscv_vlm_v_b8(" in c_single
+    assert "__riscv_vwredsum_vs_i8m1_i16m1_tum(" in c_single
+    assert "__riscv_vmerge_vxm_" not in c_single
+    assert "__riscv_vwmul_" not in c_single
+
+    _, c_fused = _emit_rvv_v100_c(mask_dot_fused)
+    assert "__riscv_vwredsum_vs_i8mf2_i16m1_tum(" in c_fused
+    assert "__riscv_vmerge_vxm_" not in c_fused
+
+
+def test_riscv_integer_pointwise_shift_add_sub_mac_contraction():
+    import triton_weft
+    import triton_weft.language as tl
+    from triton_weft.integrations import ggml_formats
+
+    @triton_weft.encoding
+    class MultiBitBlock32:
+        layout = (tl.bitorder.lsb_first, tl.byteorder.little)
+        alignment = 2
+        elements = 32
+        d: tl.f16
+        qh: tl.u2[32] @ tl.grouped(elements=32) @ tl.bit_layers(elements=8, order=tl.lo_first)
+        ql: tl.u4[32] @ tl.grouped(elements=32) @ tl.bit_layers(elements=16, order=tl.lo_first)
+
+    @triton_weft.jit(model="weft")
+    def shift_sub_dot(
+        W: tl.View[MultiBitBlock32, (K,)],
+        X: tl.View[ggml_formats.Q8_0, (K,)],
+        Y: tl.View[tl.f32, (1,)],
+    ):
+        acc = tl.f32(0.0)
+        with tl.level.blocks(K, extent=32) as kb:
+            w = tl.load(W[kb])
+            x = tl.load(X[kb])
+            q = tl.i8(w.ql) - (tl.i8(w.qh) << tl.i8(4))
+            acc += (tl.f32(w.d) * tl.f32(x.d)) * tl.f32(
+                tl.reduce_dot(q, x.q, over="k", acc_dtype=tl.i32)
+            )
+        tl.store(Y[0], acc)
+
+    @triton_weft.jit(model="weft")
+    def shift_add_dot(
+        W: tl.View[MultiBitBlock32, (K,)],
+        X: tl.View[ggml_formats.Q8_0, (K,)],
+        Y: tl.View[tl.f32, (1,)],
+    ):
+        acc = tl.f32(0.0)
+        with tl.level.blocks(K, extent=32) as kb:
+            w = tl.load(W[kb])
+            x = tl.load(X[kb])
+            q = tl.i8(w.ql) + (tl.i8(w.qh) << tl.i8(4))
+            acc += (tl.f32(w.d) * tl.f32(x.d)) * tl.f32(
+                tl.reduce_dot(q, x.q, over="k", acc_dtype=tl.i32)
+            )
+        tl.store(Y[0], acc)
+
+    @triton_weft.jit(model="weft")
+    def shift_rev_sub_dot(
+        W: tl.View[MultiBitBlock32, (K,)],
+        X: tl.View[ggml_formats.Q8_0, (K,)],
+        Y: tl.View[tl.f32, (1,)],
+    ):
+        acc = tl.f32(0.0)
+        with tl.level.blocks(K, extent=32) as kb:
+            w = tl.load(W[kb])
+            x = tl.load(X[kb])
+            # Non-commutative: (qh << 4) - ql is NOT vnmsac(ql, 16, qh).
+            q = (tl.i8(w.qh) << tl.i8(4)) - tl.i8(w.ql)
+            acc += (tl.f32(w.d) * tl.f32(x.d)) * tl.f32(
+                tl.reduce_dot(q, x.q, over="k", acc_dtype=tl.i32)
+            )
+        tl.store(Y[0], acc)
+
+    _, c_sub = _emit_rvv_v100_c(shift_sub_dot)
+    assert "__riscv_vnmsac_vx_i8m1(" in c_sub
+    assert "__riscv_vsll_vx_i8m1(" not in c_sub
+
+    _, c_add = _emit_rvv_v100_c(shift_add_dot)
+    assert "__riscv_vmacc_vx_i8m1(" in c_add
+    assert "__riscv_vsll_vx_i8m1(" not in c_add
+
+    _, c_rev = _emit_rvv_v100_c(shift_rev_sub_dot)
+    assert "__riscv_vnmsac_vx_i8m1(" not in c_rev

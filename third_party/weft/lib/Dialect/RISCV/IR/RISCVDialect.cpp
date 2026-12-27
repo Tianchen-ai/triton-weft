@@ -6506,12 +6506,41 @@ mlir::LogicalResult RVVBitplaneMergeOp::verify() {
   const bool bytePlane =
       planeElement && !planeElement.isSigned() && planeElement.getWidth() == 8 &&
       plane.getLayout().getCarrier() == "local";
-  if (!lowElement || lowElement.isSigned() || lowElement.getWidth() != 8 ||
-      (!logicalPlane && !bytePlane) || low != result ||
+  llvm::StringRef instruction = getLeaf().getInstruction();
+  const bool maskedOr = instruction == "rvv.bitplane-merge.mask";
+  const bool maskedAddSub = instruction == "rvv.bitplane-merge.mask.add" ||
+                            instruction == "rvv.bitplane-merge.mask.sub";
+  const bool supportedLowWidth =
+      lowElement &&
+      ((maskedAddSub &&
+        (lowElement.getWidth() == 8 || lowElement.getWidth() == 16 ||
+         lowElement.getWidth() == 32) &&
+        !lowElement.isSignless()) ||
+       (!maskedAddSub && !lowElement.isSigned() &&
+        (lowElement.getWidth() == 8 ||
+         (maskedOr &&
+          (lowElement.getWidth() == 16 || lowElement.getWidth() == 32)))));
+  if (!supportedLowWidth || (!logicalPlane && !bytePlane) || low != result ||
       low.getLayout().getCarrier() != "rvv" || getInsertBit() <= 0 ||
-      getInsertBit() >= 8)
+      getInsertBit() >= lowElement.getWidth())
     return emitOpError(
-        "RVV bitplane merge requires one unsigned-eight-bit RVV value and one typed logical-bit or local-byte plane");
+        "RVV bitplane merge requires a supported RVV integer value and one typed logical-bit or local-byte plane");
+  if (logicalPlane && window) {
+    auto lowLayout = low.getLayout();
+    auto planeLayout = plane.getLayout();
+    const bool matchingMaskGeometry =
+        lowLayout.getLmulEighths() > 0 && planeLayout.getLmulEighths() > 0 &&
+        lowLayout.getSew() * planeLayout.getLmulEighths() ==
+            planeLayout.getSew() * lowLayout.getLmulEighths() &&
+        lowLayout.getVl() == planeLayout.getVl() &&
+        lowLayout.getTimeFactors() == planeLayout.getTimeFactors() &&
+        lowLayout.getLaneFactors() == planeLayout.getLaneFactors() &&
+        lowLayout.getReplicaFactors() == planeLayout.getReplicaFactors() &&
+        lowLayout.getValidity() == planeLayout.getValidity();
+    if (!matchingMaskGeometry)
+      return emitOpError(
+          "RVV bitplane merge mask window layout must match the value mask ratio and vector geometry");
+  }
   if (low.getShape().size() != plane.getShape().size() ||
       low.getAxisIds() != plane.getAxisIds())
     return emitOpError(
@@ -6552,7 +6581,9 @@ mlir::LogicalResult RVVBitplaneMergeOp::verify() {
   const size_t packedPosition = static_cast<size_t>(
       packed - low.getAxisIds().asArrayRef().begin());
   const bool laneMask =
-      getLeaf().getInstruction() == "rvv.bitplane-merge.mask" &&
+      (instruction == "rvv.bitplane-merge.mask" ||
+       instruction == "rvv.bitplane-merge.mask.add" ||
+       instruction == "rvv.bitplane-merge.mask.sub") &&
       laneAxes == 1 && laneAxis == bitplaneAxis &&
       low.getLayout().getVl() > 0 && low.getLayout().getVl() % 8 == 0;
   const bool stridedByte =
@@ -6581,6 +6612,10 @@ mlir::LogicalResult RVVBitplaneMergeOp::verify() {
         "RVV bitplane merge requires one byte-aligned encoded bitplane field");
   if ((!exactLeaf(getLeaf(), "rvv", "bitplane-merge",
                   "rvv.bitplane-merge.mask", "none", "agnostic") &&
+       !exactLeaf(getLeaf(), "rvv", "bitplane-merge",
+                  "rvv.bitplane-merge.mask.add", "none", "agnostic") &&
+       !exactLeaf(getLeaf(), "rvv", "bitplane-merge",
+                  "rvv.bitplane-merge.mask.sub", "none", "agnostic") &&
        !exactLeaf(getLeaf(), "rvv", "bitplane-merge",
                   "rvv.bitplane-merge.strided", "none", "agnostic")) ||
       getLeaf().getParameters().asArrayRef() !=
@@ -6776,7 +6811,9 @@ mlir::LogicalResult RVVSignedBitmaskReduceOp::verify() {
   llvm::StringRef instruction = getLeaf().getInstruction();
   const bool complement = instruction == "rvv.signed-bitmask-reduce.complement";
   const bool widenNegate = instruction == "rvv.signed-bitmask-reduce.widen-negate";
+  const bool maskedSum = instruction == "rvv.signed-bitmask-reduce.masked-sum";
   const bool selected = instruction == "rvv.signed-bitmask-reduce.i8-i16" ||
+      maskedSum ||
       (complement && data.getLayout().getLmulEighths() <= 8) ||
       (widenNegate && data.getLayout().getLmulEighths() <= 4);
   bool onlyReductionAxisIsStreamed = hasAxis;

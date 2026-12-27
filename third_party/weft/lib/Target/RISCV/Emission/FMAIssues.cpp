@@ -14,7 +14,8 @@ mlir::LogicalResult Emitter::compileRVVIntegerMAC(riscv::RVVIntegerMACOp operati
       mlir::dyn_cast<riscv::ValueType>(operation.getMultiplier().getType()), operation.getResult().getType())
       : std::optional<llvm::SmallVector<std::pair<int64_t, int64_t>>>();
   const bool wideScalar = instruction == "rvv.vwmacc.vx" || instruction == "rvv.vwmaccu.vx";
-  const bool scalarMultiplier = instruction == "rvv.vmacc.vx" || wideScalar || rows;
+  const bool scalarMultiplier =
+      instruction == "rvv.vmacc.vx" || instruction == "rvv.vnmsac.vx" || wideScalar || rows;
   const bool unsignedWide = instruction == "rvv.vwmaccu.vv";
   const bool mixed = instruction == "rvv.vwmaccsu.vv" || instruction == "rvv.vwmaccsu.vv.swap";
   if ((!scalarMultiplier && !unsignedWide && !mixed && instruction != "rvv.vwmacc.vv" && instruction != "rvv.vmacc.vv") ||
@@ -39,6 +40,7 @@ mlir::LogicalResult Emitter::compileRVVIntegerMAC(riscv::RVVIntegerMACOp operati
     auto name = fresh("integer_mac");
     std::string intrinsic = wideScalar
         ? (instruction == "rvv.vwmaccu.vx" ? "vwmaccu_vx_" : "vwmacc_vx_")
+        : instruction == "rvv.vnmsac.vx" ? "vnmsac_vx_"
         : scalarMultiplier ? "vmacc_vx_" :
         instruction == "rvv.vmacc.vv" ? "vmacc_vv_" : mixed ? "vwmaccsu_vv_" :
         unsignedWide ? "vwmaccu_vv_" : "vwmacc_vv_";

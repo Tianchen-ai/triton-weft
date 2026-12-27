@@ -123,9 +123,23 @@ Emitter::compilePackedPlaneMerge(riscv::PackedPlaneMergeOp operation) {
 mlir::LogicalResult
 Emitter::compileRVVBitplaneMerge(riscv::RVVBitplaneMergeOp operation) {
   llvm::StringRef instruction = instructionOf(operation.getOperation());
-  if (instruction != "rvv.bitplane-merge.mask" &&
+  const bool maskedOr = instruction == "rvv.bitplane-merge.mask";
+  const bool maskedAdd = instruction == "rvv.bitplane-merge.mask.add";
+  const bool maskedSub = instruction == "rvv.bitplane-merge.mask.sub";
+  if (!maskedOr && !maskedAdd && !maskedSub &&
       instruction != "rvv.bitplane-merge.strided")
     return fail(operation, "RVV bitplane merge has no exact selected leaf");
+  const std::string maskedIntrinsic =
+      maskedAdd ? "__riscv_vadd_vx_" : maskedSub ? "__riscv_vsub_vx_"
+                                                 : "__riscv_vor_vx_";
+  auto bitScalarLiteral = [&]() -> std::string {
+    auto element =
+        mlir::cast<mlir::IntegerType>(operation.getResult().getType().getElementType());
+    const uint64_t shifted = uint64_t{1} << operation.getInsertBit();
+    std::string cType = (element.isSigned() ? "int" : "uint") +
+                        std::to_string(element.getWidth()) + "_t";
+    return "((" + cType + ")UINT64_C(" + std::to_string(shifted) + "))";
+  };
   mlir::FailureOr<Binding> low = materializeNumeric(
       operation.getLow(), bindings.lookup(operation.getLow()));
   Binding plane = bindings.lookup(operation.getPlane());
@@ -139,6 +153,7 @@ Emitter::compileRVVBitplaneMerge(riscv::RVVBitplaneMergeOp operation) {
     const std::string type = vectorType(operation.getResult());
     const int64_t parts = vectorPartCount(operation.getResult());
     const int64_t streams = streamPartCount(operation.getResult());
+    const std::string scalar = bitScalarLiteral();
     Binding result;
     result.kind = Binding::Kind::Vector;
     for (int64_t part = 0; part < parts; ++part) {
@@ -149,11 +164,9 @@ Emitter::compileRVVBitplaneMerge(riscv::RVVBitplaneMergeOp operation) {
                     "RVV bitplane merge mask has no typed part mapping");
       const std::string vl = partVL(operation.getResult(), part);
       std::string merged = fresh("bitplane_merge");
-      line(type + " " + merged + " = __riscv_vor_vx_" + suffix + "_mu(" +
+      line(type + " " + merged + " = " + maskedIntrinsic + suffix + "_mu(" +
            plane.parts[part] + ", " + low->parts[*lowPart] + ", " +
-           low->parts[*lowPart] + ", " +
-           std::to_string(int64_t(1) << operation.getInsertBit()) + ", " + vl +
-           ");");
+           low->parts[*lowPart] + ", " + scalar + ", " + vl + ");");
       result.parts.push_back(std::move(merged));
     }
     bindings[operation.getResult()] = std::move(result);
@@ -318,10 +331,9 @@ Emitter::compileRVVBitplaneMerge(riscv::RVVBitplaneMergeOp operation) {
          std::to_string(maskBits) + "((const uint8_t *)(" + record + "), " +
          vl + ");");
     std::string merged = fresh("bitplane_merge");
-    line(type + " " + merged + " = __riscv_vor_vx_" + suffix + "_mu(" +
+    line(type + " " + merged + " = " + maskedIntrinsic + suffix + "_mu(" +
          mask + ", " + low->parts[*lowPart] + ", " + low->parts[*lowPart] +
-         ", " + std::to_string(int64_t(1) << operation.getInsertBit()) + ", " +
-         vl + ");");
+         ", " + bitScalarLiteral() + ", " + vl + ");");
     result.parts.push_back(std::move(merged));
   }
   bindings[operation.getResult()] = std::move(result);
@@ -423,7 +435,8 @@ mlir::LogicalResult Emitter::compileRVVSignedBitmaskReduce(
   const auto instruction = instructionOf(operation.getOperation());
   if (instruction != "rvv.signed-bitmask-reduce.i8-i16" &&
       instruction != "rvv.signed-bitmask-reduce.complement" &&
-      instruction != "rvv.signed-bitmask-reduce.widen-negate")
+      instruction != "rvv.signed-bitmask-reduce.widen-negate" &&
+      instruction != "rvv.signed-bitmask-reduce.masked-sum")
     return fail(operation,
                 "RVV signed-bitmask reduction has no exact selected leaf");
   Binding data = bindings.lookup(operation.getData());
@@ -432,10 +445,12 @@ mlir::LogicalResult Emitter::compileRVVSignedBitmaskReduce(
   if (mlir::failed(materializedData))
     return mlir::failure();
   data = std::move(*materializedData);
+  const bool maskedSum = instruction == "rvv.signed-bitmask-reduce.masked-sum";
   if (data.kind != Binding::Kind::Vector || mask.kind != Binding::Kind::Mask ||
-      data.parts.size() != 1 || mask.parts.size() != 1)
+      data.parts.empty() || data.parts.size() != mask.parts.size() ||
+      (!maskedSum && data.parts.size() != 1))
     return fail(operation,
-                "RVV signed-bitmask reduction requires one vector data part and one materialized mask part");
+                "RVV signed-bitmask reduction requires matching vector data and materialized mask parts");
 
   auto dataType = operation.getData().getType();
   auto layout = dataType.getLayout();
@@ -444,11 +459,27 @@ mlir::LogicalResult Emitter::compileRVVSignedBitmaskReduce(
       maskBits != 16 && maskBits != 32 && maskBits != 64)
     return fail(operation,
                 "RVV signed-bitmask reduction selected an illegal mask ratio");
-  const std::string vl = partVL(operation.getData(), 0);
   const std::string suffix = vectorSuffix(operation.getData());
   std::string zero = fresh("signed_bitmask_zero");
   line("vint16m1_t " + zero +
        " = __riscv_vmv_v_x_i16m1(0, 1);");
+  if (maskedSum) {
+    std::string acc = zero;
+    for (size_t part = 0; part < data.parts.size(); ++part) {
+      std::string next = fresh("signed_bitmask_positive");
+      line("vint16m1_t " + next + " = __riscv_vwredsum_vs_" + suffix +
+           "_i16m1_tum(" + mask.parts[part] + ", " + acc + ", " +
+           data.parts[part] + ", " + acc + ", " +
+           partVL(operation.getData(), part) + ");");
+      acc = std::move(next);
+    }
+    Binding result;
+    result.kind = Binding::Kind::Scalar;
+    result.scalar = "((int32_t)__riscv_vmv_x_s_i16m1_i16(" + acc + "))";
+    bindings[operation.getResult()] = std::move(result);
+    return mlir::success();
+  }
+  const std::string vl = partVL(operation.getData(), 0);
   if (instruction == "rvv.signed-bitmask-reduce.widen-negate") {
     const std::string wideSuffix = "i16" + lmulSpelling(2 * layout.getLmulEighths());
     std::string wide = fresh("signed_bitmask_wide");

@@ -128,9 +128,48 @@ public:
       auto element = type ? dyn_cast<IntegerType>(type.getElementType()) : IntegerType();
       if (!kernel || kernel.getResourcesMaterialized() || !element || element.isSignless() ||
           element.getWidth() < 8 || element.getWidth() > 64 ||
-          root.getRhs().getType() != element || type.getLayout().getCarrier() != "rvv" ||
+          type.getLayout().getCarrier() != "rvv" ||
           type.getLayout().getSew() != element.getWidth() ||
           (type.getLayout().getValidity() != "full" && type.getLayout().getValidity() != "tail")) continue;
+      if (root.getLhs().getType() == type && root.getRhs().getType() == type) {
+        // Direct modular shift-add / shift-sub contraction:
+        //   low + (high << k) -> vmacc.vx(acc=low, scalar=1<<k, vec=high)
+        //   low - (high << k) -> vnmsac.vx(acc=low, scalar=1<<k, vec=high)
+        // Subtraction is non-commutative: only RHS may carry the shifted term.
+        const bool isSub = root.getKind() == "sub";
+        const unsigned maxSide = isSub ? 1 : 2;
+        for (unsigned attempt = 0; attempt < maxSide; ++attempt) {
+          const unsigned shiftSide = isSub ? 1 : attempt;
+          auto shift = root->getOperand(shiftSide).getDefiningOp<riscv::BinaryOp>();
+          Value low = root->getOperand(1 - shiftSide);
+          if (!shift || shift.getKind() != "shl" || !shift.getResult().hasOneUse() ||
+              shift->getBlock() != root->getBlock() || shift.getLhs().getType() != type ||
+              shift.getResult().getType() != type || low.getType() != type) continue;
+          auto amount = sharedConstant(shift.getRhs());
+          if (!amount || *amount <= 0 || *amount >= element.getWidth()) continue;
+          bool ordered = true;
+          for (Operation *op = shift->getNextNode(); op != root; op = op->getNextNode()) {
+            if (op->getNumRegions() || !riscv::hasOnlyReadEffects(op)) { ordered = false; break; }
+          }
+          if (!ordered) continue;
+          b.setInsertionPoint(root);
+          auto factor = riscv::ConstantOp::create(b, root.getLoc(), element,
+              b.getIntegerAttr(element, llvm::APInt(element.getWidth(), 1).shl(*amount)));
+          StringRef instruction = isSub ? "rvv.vnmsac.vx" : "rvv.vmacc.vx";
+          auto mac = riscv::RVVIntegerMACOp::create(b, root.getLoc(), type, shift.getLhs(),
+              factor.getResult(), low,
+              leaf(b, "rvv", "integer-mac", instruction, instruction,
+                   2 * type.getLayout().getRegisterGroups(), type.getLayout().getRegisterGroups(),
+                   0, 0, "none", "exact"));
+          copyOrigin(root, mac);
+          b.replaceOp(root, mac.getResult());
+          b.eraseOp(shift);
+          ++selected;
+          break;
+        }
+        continue;
+      }
+      if (root.getRhs().getType() != element) continue;
       Value assembled = root.getLhs();
       auto reinterpret = assembled.getDefiningOp<riscv::CastOp>();
       if (reinterpret) {

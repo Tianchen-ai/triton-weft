@@ -258,7 +258,11 @@ LogicalResult RVVIntegerMACOp::verify() {
   if (instruction.empty() || getAccumulator().getType() != type)
     return emitOpError("integer MAC requires matching coordinates and its selected modular or widening precision");
   auto leaf = getLeaf();
-  if (!detail::exactLeaf(leaf, "rvv", "integer-mac", instruction, "none", "exact") ||
+  StringRef selected = leaf.getInstruction();
+  bool allowed = selected == instruction ||
+      (instruction == "rvv.vmacc.vx" && selected == "rvv.vnmsac.vx");
+  if (!allowed ||
+      !detail::exactLeaf(leaf, "rvv", "integer-mac", selected, "none", "exact") ||
       leaf.getTemporaryGroups() || leaf.getFragmentGroups() || leaf.getLocalBytes() ||
       !leaf.getParameters().empty())
     return emitOpError("integer MAC requires its exact typed arithmetic leaf");

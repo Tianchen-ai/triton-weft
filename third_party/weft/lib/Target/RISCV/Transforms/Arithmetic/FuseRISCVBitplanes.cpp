@@ -58,6 +58,7 @@ struct SignedBitmaskReductionRelation {
   riscv::RVVBitmaskWindowLoadOp mask;
   int64_t reductionAxis = 0;
   int64_t extent = 0;
+  bool unsignedMask = false;
 };
 
 struct MaskedNegateRelation {
@@ -93,19 +94,26 @@ mlir::Value stripSingleUsePureCopies(mlir::Value value, mlir::Block *block) {
 // relation must use that same semantic edge, rather than requiring the old
 // cast spelling to survive until this pass.
 mlir::Value numericBitInput(mlir::Value value) {
-  mlir::Value bit;
-  if (auto widen = value.getDefiningOp<riscv::WidenOp>())
-    bit = widen.getInput();
-  else if (auto cast = value.getDefiningOp<riscv::CastOp>())
-    bit = cast.getInput();
-  else if (auto select = value.getDefiningOp<riscv::SelectOp>();
-           select && riscv_internal::constantInt(select.getTrueValue()) == 1 &&
-           riscv_internal::constantInt(select.getFalseValue()) == 0)
-    bit = select.getCondition();
-  auto type = bit ? mlir::dyn_cast<mlir::IntegerType>(
-                        riscv_internal::logicalElement(bit.getType()))
-                  : mlir::IntegerType();
-  return type && type.getWidth() == 1 && !type.isSigned() ? bit : mlir::Value();
+  for (unsigned depth = 0; depth < 3 && value; ++depth) {
+    mlir::Value bit;
+    if (auto widen = value.getDefiningOp<riscv::WidenOp>())
+      bit = widen.getInput();
+    else if (auto cast = value.getDefiningOp<riscv::CastOp>())
+      bit = cast.getInput();
+    else if (auto select = value.getDefiningOp<riscv::SelectOp>();
+             select && riscv_internal::constantInt(select.getTrueValue()) == 1 &&
+             riscv_internal::constantInt(select.getFalseValue()) == 0)
+      bit = select.getCondition();
+    else
+      break;
+    auto type = bit ? mlir::dyn_cast<mlir::IntegerType>(
+                          riscv_internal::logicalElement(bit.getType()))
+                    : mlir::IntegerType();
+    if (type && type.getWidth() == 1 && !type.isSigned())
+      return bit;
+    value = riscv_internal::stripRepresentationConversions(bit);
+  }
+  return mlir::Value();
 }
 
 std::optional<MaskedNegateRelation>
@@ -280,17 +288,81 @@ matchSignedBitmaskReduction(riscv::RVVWidenDotOp dot, mlir::Value centered,
       dataType.getLayout().getLmulEighths() <= 0 ||
       dataType.getLayout().getLmulEighths() > 64 ||
       dataType.getLayout().getTimeFactors()[position] != 1 ||
-      dataType.getLayout().getLaneFactors()[position] != extent)
+      dataType.getLayout().getLaneFactors()[position] != extent ||
+      mask.getResult().getType().getLayout() != dataType.getLayout() ||
+      !mask.getResult().hasOneUse())
     return std::nullopt;
   return SignedBitmaskReductionRelation{data, centeredRoot, mask,
-                                        reductionAxis, extent};
+                                        reductionAxis, extent, false};
+}
+
+std::optional<SignedBitmaskReductionRelation>
+matchUnsignedBitmaskReduction(riscv::RVVWidenDotOp dot, mlir::Value bitRoot,
+                              mlir::Value data) {
+  if (!dot || dot.getOver().size() != 1)
+    return std::nullopt;
+  mlir::Value bitValue = riscv_internal::stripRepresentationConversions(bitRoot);
+  bitValue = numericBitInput(bitValue);
+  if (!bitValue)
+    return std::nullopt;
+  bitValue = riscv_internal::stripRepresentationConversions(bitValue);
+  auto mask = bitValue.getDefiningOp<riscv::RVVBitmaskWindowLoadOp>();
+  auto dataType = mlir::dyn_cast<riscv::ValueType>(data.getType());
+  auto bitRootType = mlir::dyn_cast<riscv::ValueType>(bitRoot.getType());
+  auto dataElement = dataType
+                         ? mlir::dyn_cast<mlir::IntegerType>(
+                               dataType.getElementType())
+                         : mlir::IntegerType();
+  auto bitRootElement =
+      bitRootType
+          ? mlir::dyn_cast<mlir::IntegerType>(bitRootType.getElementType())
+          : mlir::IntegerType();
+  auto resultElement =
+      mlir::dyn_cast<mlir::IntegerType>(dot.getResult().getType());
+  const int64_t reductionAxis = dot.getOver()[0];
+  auto axis = dataType
+                  ? llvm::find(dataType.getAxisIds().asArrayRef(), reductionAxis)
+                  : llvm::ArrayRef<int64_t>::iterator();
+  if (!mask || !mask.getResult().hasOneUse() ||
+      mask.getLeaf().getInstruction() != "rvv.bitmask-window-load" ||
+      !dataType || !bitRootType || !dataElement || !dataElement.isSigned() ||
+      dataElement.getWidth() != 8 || !bitRootElement ||
+      bitRootElement.isSignless() || bitRootElement.getWidth() != 8 ||
+      !resultElement || !resultElement.isSigned() ||
+      resultElement.getWidth() != 32 ||
+      dataType.getShape() != bitRootType.getShape() ||
+      dataType.getAxisIds() != bitRootType.getAxisIds() ||
+      dataType.getLayout() != bitRootType.getLayout() ||
+      mask.getResult().getType().getShape() != dataType.getShape() ||
+      mask.getResult().getType().getAxisIds() != dataType.getAxisIds() ||
+      mask.getResult().getType().getLayout() != dataType.getLayout() ||
+      axis == dataType.getAxisIds().asArrayRef().end())
+    return std::nullopt;
+  const size_t position = static_cast<size_t>(
+      axis - dataType.getAxisIds().asArrayRef().begin());
+  const int64_t extent = dataType.getShape()[position];
+  if (extent <= 0 || extent >= 256 ||
+      dataType.getLayout().getLmulEighths() <= 0 ||
+      dataType.getLayout().getLmulEighths() > 64 ||
+      dataType.getLayout().getTimeFactors()[position] *
+              dataType.getLayout().getLaneFactors()[position] !=
+          extent)
+    return std::nullopt;
+  for (size_t index = 0; index < dataType.getShape().size(); ++index)
+    if (index != position &&
+        (dataType.getLayout().getTimeFactors()[index] != 1 ||
+         dataType.getLayout().getLaneFactors()[index] != 1))
+      return std::nullopt;
+  return SignedBitmaskReductionRelation{data, bitRoot, mask,
+                                        reductionAxis, extent, true};
 }
 
 std::optional<BitplaneRelation>
-matchLogicalBitplane(riscv::BinaryOp merge, mlir::Value low,
-                     riscv::BinaryOp shiftHigh, int64_t insertBit) {
+matchLogicalBitplane(mlir::Operation *mergeOp, llvm::StringRef kind,
+                     mlir::Value low, mlir::Value bitSource,
+                     int64_t insertBit) {
   mlir::Value planeValue =
-      riscv_internal::stripRepresentationConversions(shiftHigh.getLhs());
+      riscv_internal::stripRepresentationConversions(bitSource);
   planeValue = numericBitInput(planeValue);
   if (!planeValue)
     return std::nullopt;
@@ -301,7 +373,8 @@ matchLogicalBitplane(riscv::BinaryOp merge, mlir::Value low,
                    ? window.getField().getDefiningOp<riscv::FieldOp>()
                    : riscv_internal::sourceField(planeValue);
   auto lowType = mlir::dyn_cast<riscv::ValueType>(low.getType());
-  auto resultType = mlir::dyn_cast<riscv::ValueType>(merge.getResult().getType());
+  auto resultType =
+      mlir::dyn_cast<riscv::ValueType>(mergeOp->getResult(0).getType());
   auto planeType = window
                        ? window.getResult().getType()
                        : (plane ? mlir::dyn_cast<riscv::ValueType>(
@@ -313,13 +386,37 @@ matchLogicalBitplane(riscv::BinaryOp merge, mlir::Value low,
   auto planeInteger = planeType ? mlir::dyn_cast<mlir::IntegerType>(
                                       riscv_internal::logicalElement(planeType))
                                 : mlir::IntegerType();
+  const bool isOr = kind == "or";
+  const bool isAdd = kind == "add";
+  const bool isSub = kind == "sub";
   if (!plane || !lowType || !resultType || !planeType || !lowInteger ||
-      lowInteger.isSigned() || lowInteger.getWidth() != 8 || !planeInteger ||
-      planeInteger.isSigned() || planeInteger.getWidth() != 1 ||
-      lowType != resultType || lowType.getLayout().getCarrier() != "rvv" ||
+      lowInteger.isSignless() ||
+      (lowInteger.getWidth() != 8 && lowInteger.getWidth() != 16 &&
+       lowInteger.getWidth() != 32) ||
+      (isOr && lowInteger.isSigned()) ||
+      insertBit <= 0 || insertBit >= lowInteger.getWidth() ||
+      !planeInteger || planeInteger.isSigned() ||
+      planeInteger.getWidth() != 1 || lowType != resultType ||
+      lowType.getLayout().getCarrier() != "rvv" ||
       lowType.getShape() != planeType.getShape() ||
       lowType.getAxisIds() != planeType.getAxisIds())
     return std::nullopt;
+  if (window) {
+    if (!window.getResult().hasOneUse() ||
+        window.getLeaf().getInstruction() != "rvv.bitmask-window-load")
+      return std::nullopt;
+    auto lowLayout = lowType.getLayout();
+    auto planeLayout = planeType.getLayout();
+    if (lowLayout.getLmulEighths() <= 0 || planeLayout.getLmulEighths() <= 0 ||
+        lowLayout.getSew() * planeLayout.getLmulEighths() !=
+            planeLayout.getSew() * lowLayout.getLmulEighths() ||
+        lowLayout.getVl() != planeLayout.getVl() ||
+        lowLayout.getTimeFactors() != planeLayout.getTimeFactors() ||
+        lowLayout.getLaneFactors() != planeLayout.getLaneFactors() ||
+        lowLayout.getReplicaFactors() != planeLayout.getReplicaFactors() ||
+        lowLayout.getValidity() != planeLayout.getValidity())
+      return std::nullopt;
+  }
 
   riscv_internal::FieldFacts facts = riscv_internal::fieldFacts(plane);
   if (facts.mapping != "grouped_layered" || facts.group != 8 ||
@@ -348,8 +445,10 @@ matchLogicalBitplane(riscv::BinaryOp merge, mlir::Value low,
                         : kernel::EncodingType();
   if (!encoding || riscv_internal::interleaveRows(plane, encoding) != 0)
     return std::nullopt;
-  return BitplaneRelation{low, plane, planeValue, insertBit,
-                          "rvv.bitplane-merge.mask", {}};
+  llvm::StringRef instruction = isAdd ? "rvv.bitplane-merge.mask.add"
+                                      : isSub ? "rvv.bitplane-merge.mask.sub"
+                                              : "rvv.bitplane-merge.mask";
+  return BitplaneRelation{low, plane, planeValue, insertBit, instruction, {}};
 }
 
 riscv::FieldOp sourceSubByteField(mlir::Value value) {
@@ -443,22 +542,48 @@ matchPackedPlaneMerge(riscv::BinaryOp merge, mlir::Value low,
 std::optional<BitplaneRelation> matchBitplane(riscv::BinaryOp merge,
                                               mlir::Value low,
                                               mlir::Value high) {
-  if (!merge || merge.getKind() != "or")
+  if (!merge)
+    return std::nullopt;
+  const bool isOr = merge.getKind() == "or";
+  const bool isAdd = merge.getKind() == "add";
+  const bool isSub = merge.getKind() == "sub";
+  if (!isOr && !isAdd && !isSub)
     return std::nullopt;
   auto shiftHigh = riscv_internal::stripRepresentationConversions(high)
                        .getDefiningOp<riscv::BinaryOp>();
-  if (!shiftHigh || shiftHigh.getKind() != "shl")
+  if (!shiftHigh)
     return std::nullopt;
-  auto insertBit = riscv_internal::constantInt(shiftHigh.getRhs());
-  if (!insertBit || *insertBit <= 0 || *insertBit >= 8)
+  mlir::Value bitSource;
+  std::optional<int64_t> insertBit;
+  if (shiftHigh.getKind() == "shl") {
+    insertBit = riscv_internal::constantInt(shiftHigh.getRhs());
+    bitSource = shiftHigh.getLhs();
+  } else if ((isAdd || isSub) && shiftHigh.getKind() == "mul") {
+    if (auto scale = riscv_internal::constantInt(shiftHigh.getRhs());
+        scale && *scale > 1 && llvm::isPowerOf2_64(static_cast<uint64_t>(*scale))) {
+      insertBit = static_cast<int64_t>(llvm::Log2_64(static_cast<uint64_t>(*scale)));
+      bitSource = shiftHigh.getLhs();
+    } else if (auto scale = riscv_internal::constantInt(shiftHigh.getLhs());
+               scale && *scale > 1 && llvm::isPowerOf2_64(static_cast<uint64_t>(*scale))) {
+      insertBit = static_cast<int64_t>(llvm::Log2_64(static_cast<uint64_t>(*scale)));
+      bitSource = shiftHigh.getRhs();
+    }
+  }
+  if (!insertBit || *insertBit <= 0 || *insertBit >= 32)
     return std::nullopt;
 
-  if (auto packed =
-          matchPackedPlaneMerge(merge, low, shiftHigh, *insertBit))
-    return packed;
+  if (isOr && *insertBit < 8 && shiftHigh.getKind() == "shl") {
+    if (auto packed =
+            matchPackedPlaneMerge(merge, low, shiftHigh, *insertBit))
+      return packed;
+  }
 
-  if (auto logical = matchLogicalBitplane(merge, low, shiftHigh, *insertBit))
+  if (auto logical = matchLogicalBitplane(merge.getOperation(), merge.getKind(),
+                                          low, bitSource, *insertBit))
     return logical;
+
+  if (!isOr || shiftHigh.getKind() != "shl" || *insertBit >= 8)
+    return std::nullopt;
 
   mlir::Value shifted;
   if (!isBinaryWithConstant(
@@ -696,6 +821,12 @@ public:
         relation =
             matchSignedBitmaskReduction(dot, dot.getLhs(), dot.getRhs());
       if (!relation)
+        relation =
+            matchUnsignedBitmaskReduction(dot, dot.getRhs(), dot.getLhs());
+      if (!relation)
+        relation =
+            matchUnsignedBitmaskReduction(dot, dot.getLhs(), dot.getRhs());
+      if (!relation)
         continue;
       auto dataType =
           mlir::cast<riscv::ValueType>(relation->data.getType());
@@ -711,7 +842,10 @@ public:
       // A fractional byte carrier can widen into one architectural register.
       // Negation there represents -(-128) exactly and needs no population-count
       // correction. Larger carriers retain the bounded existing supplies.
-      llvm::StringRef instruction = dataType.getLayout().getLmulEighths() <= 4
+      // An unsigned {0, 1} bitmask directly gates one masked vwredsum.
+      llvm::StringRef instruction = relation->unsignedMask
+          ? "rvv.signed-bitmask-reduce.masked-sum"
+          : dataType.getLayout().getLmulEighths() <= 4
           ? "rvv.signed-bitmask-reduce.widen-negate"
           : dataType.getLayout().getLmulEighths() <= 8
           ? "rvv.signed-bitmask-reduce.complement"
@@ -868,12 +1002,15 @@ public:
 
     llvm::SmallVector<riscv::BinaryOp> merges;
     getOperation().walk([&](riscv::BinaryOp operation) {
-      if (operation.getKind() == "or")
+      if (operation.getKind() == "or" || operation.getKind() == "add" ||
+          operation.getKind() == "sub")
         merges.push_back(operation);
     });
+    llvm::SmallVector<mlir::Value> deadMergeOperands;
     for (riscv::BinaryOp merge : merges) {
       auto relation = matchBitplane(merge, merge.getLhs(), merge.getRhs());
-      if (!relation)
+      // Subtraction is non-commutative: never swap operands for sub.
+      if (!relation && merge.getKind() != "sub")
         relation = matchBitplane(merge, merge.getRhs(), merge.getLhs());
       if (!relation)
         continue;
@@ -922,6 +1059,57 @@ public:
                      rewriter.getStringAttr("weft_kernel.binary"));
         rewriter.replaceOp(merge, rvv.getResult());
       }
+      deadMergeOperands.append(oldOperands.begin(), oldOperands.end());
+    }
+    for (mlir::Value operand : deadMergeOperands)
+      eraseDeadTree(operand, rewriter);
+
+    // SelectRISCVIntegerMACs runs before bitplane fusion and may already have
+    // contracted `low + bit * (1 << k)` into `rvv.vmacc.vx`. Fuse that case
+    // into masked `vadd.vx_mu` as well to avoid materializing the bitmask.
+    llvm::SmallVector<riscv::RVVIntegerMACOp> bitplaneMacs;
+    getOperation().walk([&](riscv::RVVIntegerMACOp mac) {
+      if (mac.getLeaf().getInstruction() == "rvv.vmacc.vx")
+        bitplaneMacs.push_back(mac);
+    });
+    for (riscv::RVVIntegerMACOp mac : bitplaneMacs) {
+      auto scale = riscv_internal::constantInt(mac.getMultiplier());
+      if (!scale || *scale <= 1 ||
+          !llvm::isPowerOf2_64(static_cast<uint64_t>(*scale)))
+        continue;
+      const int64_t insertBit =
+          static_cast<int64_t>(llvm::Log2_64(static_cast<uint64_t>(*scale)));
+      auto relation = matchLogicalBitplane(
+          mac.getOperation(), "add", mac.getAccumulator(), mac.getVector(),
+          insertBit);
+      if (!relation)
+        continue;
+      llvm::SmallVector<mlir::Value> oldOperands(mac->getOperands());
+      rewriter.setInsertionPoint(mac);
+      if (auto window = relation->physicalPlane
+                            .getDefiningOp<riscv::RVVBitmaskWindowLoadOp>()) {
+        auto selected = window.getLeaf();
+        window->setAttr(
+            "leaf",
+            riscv_internal::leaf(
+                rewriter, selected.getEngine(), selected.getFamily(),
+                "rvv.bitmask-window-mask", "rvv.bitmask-window-mask",
+                selected.getOperandGroups(), selected.getResultGroups(),
+                selected.getTemporaryGroups(), selected.getFragmentGroups(),
+                selected.getMask(), selected.getTail(),
+                selected.getParameters(), selected.getLocalBytes()));
+      }
+      auto rvv = riscv::RVVBitplaneMergeOp::create(rewriter,
+          mac.getLoc(), mac.getResult().getType(), relation->low,
+          relation->physicalPlane, relation->insertBit,
+          riscv_internal::leaf(rewriter, "rvv", "bitplane-merge",
+                               relation->instruction, relation->instruction,
+                               0, 0, 1, 0, "none", "agnostic",
+                               {relation->insertBit}));
+      riscv_internal::copyOrigin(mac, rvv);
+      rvv->setAttr("canonical_op",
+                   rewriter.getStringAttr("weft_kernel.binary"));
+      rewriter.replaceOp(mac, rvv.getResult());
       for (mlir::Value operand : oldOperands)
         eraseDeadTree(operand, rewriter);
     }
