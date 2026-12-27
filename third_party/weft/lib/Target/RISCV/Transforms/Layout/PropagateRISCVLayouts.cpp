@@ -2013,8 +2013,17 @@ std::optional<int64_t> encodedLaneLimit(mlir::Value value, int64_t laneAxis) {
       auto logicalFieldAxes = type.getAxisIds().asArrayRef().take_back(
           static_cast<size_t>(facts.logicalRank));
       if (facts.mapping == "grouped_layered" && facts.layer > 0 &&
-          llvm::is_contained(logicalFieldAxes, laneAxis))
+          llvm::is_contained(logicalFieldAxes, laneAxis)) {
+        // A byte-aligned lo_first u1 field with group=8 and layer=1 packs eight
+        // consecutive bits per byte across adjacent groups, forming one
+        // contiguous RVV bitmask (vlm) rather than a 1-element layer boundary.
+        auto element = mlir::dyn_cast<mlir::IntegerType>(type.getElementType());
+        if (element && element.isUnsigned() && element.getWidth() == 1 &&
+            facts.group == 8 && facts.layer == 1 &&
+            facts.order == "lo_first" && facts.bitOffset % 8 == 0)
+          return std::nullopt;
         return facts.layer;
+      }
       return std::nullopt;
     }
     if (auto conversion =

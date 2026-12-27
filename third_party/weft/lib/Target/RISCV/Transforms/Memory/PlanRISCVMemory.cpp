@@ -4351,6 +4351,55 @@ public:
     // defines one exact byte-mask window.  Materialize that physical access
     // before the generic layout conversion so emission never has to recover
     // packed storage geometry from a vector value.
+    llvm::SmallVector<riscv::FieldOp> directRVVBitmaskFields;
+    getOperation().walk([&](riscv::FieldOp field) {
+      auto type = mlir::dyn_cast<riscv::ValueType>(field.getResult().getType());
+      auto element = type ? mlir::dyn_cast<mlir::IntegerType>(type.getElementType())
+                          : mlir::IntegerType();
+      const auto facts = riscv_internal::fieldFacts(field);
+      if (!type || !element || element.isSigned() || element.getWidth() != 1 ||
+          type.getLayout().getCarrier() != "rvv" ||
+          facts.mapping != "grouped_layered" || facts.group <= 0 ||
+          facts.layer <= 0 || facts.group != facts.layer * 8 ||
+          facts.order != "lo_first" || facts.bitOffset % 8 ||
+          (bitmaskWindowAccessForm(field) == "strided" && facts.chunkBytes != 1))
+        return;
+      directRVVBitmaskFields.push_back(field);
+    });
+    for (riscv::FieldOp field : directRVVBitmaskFields) {
+      auto origType = mlir::cast<riscv::ValueType>(field.getResult().getType());
+      auto shape = origType.getShape().asArrayRef();
+      llvm::SmallVector<int64_t> ones(shape.size(), 1);
+      llvm::SmallVector<int64_t> localFactors(shape.begin(), shape.end());
+      auto localLayout = riscv::LayoutAttr::get(
+          builder.getContext(), "local", origType.getAxisIds(),
+          riscv_internal::integers(builder, ones),
+          riscv_internal::integers(builder, ones),
+          riscv_internal::integers(builder, ones),
+          riscv_internal::integers(builder, ones),
+          riscv_internal::integers(builder, localFactors),
+          8, 0, 1, 0, "full");
+      field.getResult().setType(riscv_internal::withLayout(origType, localLayout));
+      llvm::SmallVector<mlir::OpOperand *> directUses;
+      for (mlir::OpOperand &use : field.getResult().getUses()) {
+        if (!mlir::isa<riscv::FieldReadOp, riscv::ConvertLayoutOp,
+                       riscv::ExtractOp, riscv::RVVBitmaskWindowLoadOp>(
+                use.getOwner()))
+          directUses.push_back(&use);
+      }
+      if (!directUses.empty()) {
+        rewriter.setInsertionPointAfter(field);
+        auto bridge = riscv::ConvertLayoutOp::create(
+            rewriter, field.getLoc(), origType, field.getResult(),
+            riscv_internal::layoutConversion(rewriter, localLayout,
+                                             origType.getLayout()),
+            riscv::AccessAttr(), riscv_internal::unselectedLeaf(rewriter));
+        riscv_internal::copyOrigin(field, bridge);
+        for (mlir::OpOperand *use : directUses)
+          use->set(bridge.getResult());
+      }
+    }
+
     llvm::SmallVector<mlir::Operation *> directBitmaskTransfers;
     getOperation().walk([&](mlir::Operation *operation) {
       if (mlir::isa<riscv::ConvertLayoutOp, riscv::FieldReadOp>(operation))
